@@ -130,7 +130,7 @@ export function fakeTime() {
   };
 }
 
-export async function fakeBridge(side = 'chrome', nativeTimers = false) {
+export async function fakeBridge(side = 'chrome', nativeTimers = false, options = {}) {
   const data = fixture(side);
   const storage = {};
   const ports = [];
@@ -141,7 +141,8 @@ export async function fakeBridge(side = 'chrome', nativeTimers = false) {
   const current = { id: target.tabId, windowId: target.windowId, active: true, url: target.origin + '/login?secret=fake' };
   const clock = fakeTime();
   const runtime = {
-    id: ids[side], getURL: path => 'test-extension://local/' + path,
+    id: ids[side], getManifest: () => ({ version: options.version ?? '1.0.3' }),
+    getURL: path => (side === 'chrome' ? 'chrome-extension://' : 'moz-extension://') + 'local/' + path,
     onStartup: event(), onInstalled: event(), onMessage: event(),
     connectNative(host) {
       const port = {
@@ -168,7 +169,7 @@ export async function fakeBridge(side = 'chrome', nativeTimers = false) {
       }
     }
   };
-  startBridge(api, nativeTimers ? undefined : clock);
+  startBridge(api, nativeTimers ? undefined : clock, options.fetchResource ?? (async () => ({ ok: false })));
   await flush();
   const sender = { id: runtime.id, url: runtime.getURL('popup.html') };
   const popup = (action, context = target) => new Promise(resolve => {

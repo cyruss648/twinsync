@@ -11,6 +11,7 @@ function coldStart(local, side = 'chrome', bookmarks = fixture(side).bookmarks) 
   const clock = fakeTime(), ports = [];
   const runtime = {
     id: ids[side], getURL: path => 'test-extension://local/' + path,
+    getManifest: () => ({ version: '1.0.3' }),
     onMessage: event(), onStartup: event(), onInstalled: event(),
     connectNative() {
       const port = {

@@ -7,6 +7,8 @@ if [[ $# != 1 || -z "$1" ]]; then
 fi
 
 src="$(cd "$(dirname "$0")" && pwd -P)"
+checker="$src/../Scripts/extension_versions.py"
+python3 -I -B "$checker" check
 mkdir -p "$1"
 dest="$(cd "$1" && pwd -P)"
 if [[ "$dest" == "$src" || "$dest" == "/" ]]; then
@@ -21,3 +23,5 @@ for side in chrome zen; do
     done
     install -m 0644 "$src/$side/manifest.json" "$dest/$side/manifest.json"
 done
+install -m 0644 "$src/versions.json" "$dest/versions.json"
+python3 -I -B "$checker" check --bundle "$dest"

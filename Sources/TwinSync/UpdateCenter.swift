@@ -40,6 +40,7 @@ final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate {
     private var relaunchPending = false
     private var shortInterval: Task<Void, Never>?
     private var recheck: Task<Void, Never>?
+    var installingApplication: Bool { relaunchPending || installation.phase == .requested }
 
     var currentVersion: String {
         let info = Bundle.main.infoDictionary
@@ -149,12 +150,14 @@ final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate {
         let unlocked = !screenLocked && !screenAsleep && session?[kCGSessionOnConsoleKey as String] as? Bool == true &&
             session?["CGSSessionScreenIsLocked"] as? Bool != true
         let occupied = model?.canPresent != true || model?.error != nil || model?.copiedChangeCount != nil ||
-            historyOpen || NSApp.modalWindow != nil || NSApp.windows.contains(where: { $0.attachedSheet != nil })
+            historyOpen || model?.extensions.waiting == true || NSApp.modalWindow != nil ||
+            NSApp.windows.contains(where: { $0.attachedSheet != nil })
         return .init(occupied: occupied, screenUnlocked: unlocked,
                      vaultLocked: model?.unlocked == false, inBackground: !NSApp.isActive)
     }
 
     private func observe(_ model: AppModel, _ updater: SPUUpdater) {
+        model.extensions.objectWillChange.sink { [weak self] _ in self?.wake() }.store(in: &observers)
         model.objectWillChange.sink { [weak self] _ in
             self?.installation.interruptQuietPeriod()
             self?.wake()

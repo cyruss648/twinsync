@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "双栖 TwinSync",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "通过本机双栖应用同步 Chrome 与 Zen 书签，按需打开当前网站的共享密码库。",
   "minimum_chrome_version": "134",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxe8+levdrSW/oG6rS9gzh+QVZZ5CUWP/sS7k8V52eLCbG/7uzZUOyuUx2Uv7Etq7SazTDuZEND0GFNGC34oo7sU+0/jx2xVVqBAus8E2jSRq9evG4fpsaQWc5+iwg1uBLsIjvdxWqzCps7KR3w7pZFJgmiI3AKVokukuLA3SI0rNFduk40paFS7xkgoQYf6CO3f0O5wjIUAH8ZpLeUGpdvJGmLUwATUNQXU6QURa4dnfiQbdjl3mBee0itP7SD9tIIUtZ/g4RLqGsQyxD+o2wZCLqhAWMBlNib87BE8Y0pwkhbUgHkLX9XDCKgroxpmvzmsXDGDrF4WgFsob2STGJQIDAQAB",

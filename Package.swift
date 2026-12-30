@@ -20,7 +20,8 @@ let package = Package(
             .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])
         ]),
         .executableTarget(name: "TwinBridge", dependencies: ["SyncCore"]),
-        .testTarget(name: "SyncCoreTests", dependencies: ["SyncCore"])
+        .testTarget(name: "SyncCoreTests", dependencies: ["SyncCore"]),
+        .testTarget(name: "TwinSyncTests", dependencies: ["TwinSync", "SyncCore"])
     ],
     swiftLanguageModes: [.v5]
 )

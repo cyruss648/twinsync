@@ -13,6 +13,8 @@ struct FromExtension: Decodable {
     var origin: String?
     var message: String?
     var ok: Bool?
+    var extensionVersion: String?
+    var managed: Bool?
 }
 
 private struct ToExtension: Encodable {
@@ -26,6 +28,8 @@ private struct ToExtension: Encodable {
     var origin: String?
     var username: String?
     var password: String?
+    var fromVersion: String?
+    var targetVersion: String?
 }
 
 private final class Channel {
@@ -56,6 +60,7 @@ final class BrowserSession: BookClient, Identifiable {
     let side: Side
     let instance: String
     let roots: [RootRef]
+    let build: BrowserBuild
     private let channel: Channel
     private var pending = [String: CheckedContinuation<FromExtension, Error>]()
     private(set) var paired = false
@@ -63,11 +68,12 @@ final class BrowserSession: BookClient, Identifiable {
     var onMessage: ((BrowserSession, FromExtension) -> Void)?
     var onClose: ((BrowserSession) -> Void)?
 
-    fileprivate init(_ channel: Channel, side: Side, instance: String, roots: [RootRef]) {
+    fileprivate init(_ channel: Channel, side: Side, instance: String, roots: [RootRef], build: BrowserBuild) {
         self.channel = channel
         self.side = side
         self.instance = instance
         self.roots = roots
+        self.build = build
     }
 
     func status(paired: Bool, message: String) {
@@ -76,6 +82,13 @@ final class BrowserSession: BookClient, Identifiable {
     }
     func result(_ request: String, _ message: String) {
         try? send(ToExtension(type: "result", request: request, message: message))
+    }
+    var canReload: Bool { paired && !closed && pending.isEmpty && build.managed }
+    func reload(_ request: BrowserReload.Request) throws {
+        guard canReload, request.session == id, request.instance == instance,
+              request.from == build.version else { throw Problem("扩展连接已变化，请重新检查。") }
+        try send(ToExtension(type: "reloadExtension", request: request.id,
+                             fromVersion: request.from, targetVersion: request.target))
     }
     func fill(_ request: String, item: VaultItem, password: String) throws {
         guard paired, !closed else { throw Problem("等待期间连接已失效。") }
@@ -122,7 +135,7 @@ final class BrowserSession: BookClient, Identifiable {
     }
     fileprivate func receive(_ message: FromExtension) {
         guard !closed else { return }
-        if let key = message.request, let continuation = pending.removeValue(forKey: key) {
+        if message.type != "reloadResult", let key = message.request, let continuation = pending.removeValue(forKey: key) {
             if message.type == "error" {
                 let detail = String((message.message ?? "请重新预览。").prefix(180))
                 continuation.resume(throwing: Problem("\(side.title) · \(detail)"))
@@ -199,7 +212,8 @@ final class BridgeServer {
         timeout.tv_sec = 0
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
         let session = DispatchQueue.main.sync {
-            let session = BrowserSession(channel, side: side, instance: instance, roots: roots)
+            let session = BrowserSession(channel, side: side, instance: instance, roots: roots,
+                                         build: BrowserBuild(version: hello.extensionVersion, managed: hello.managed))
             receive(session)
             return session
         }

@@ -17,7 +17,12 @@ concurrency:
 
 jobs:
   check:
-    runs-on: macos-26
+    runs-on: &macos >-
+      ${{ (endsWith(github.run_attempt, '1') ||
+           endsWith(github.run_attempt, '3') ||
+           endsWith(github.run_attempt, '5') ||
+           endsWith(github.run_attempt, '7') ||
+           endsWith(github.run_attempt, '9')) && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,7 +41,7 @@ jobs:
     environment:
       name: signing
       deployment: false
-    runs-on: macos-26
+    runs-on: *macos
     timeout-minutes: 45
     permissions:
       contents: write
@@ -46,7 +51,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check tag, build number and public release notes
+      - name: Check tag, build number, release notes and extension history
         run: |
           set -euo pipefail
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
@@ -108,7 +113,7 @@ jobs:
     environment:
       name: signing
       deployment: false
-    runs-on: macos-26
+    runs-on: *macos
     timeout-minutes: 45
     permissions:
       contents: read
@@ -120,6 +125,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-parse refs/remotes/origin/main)" = "$GITHUB_SHA"
           test -z "$(git status --porcelain)"
+          version="$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
+          python3 -I -B Scripts/release.py check-history --tag "v$version"
       - *stage
       - *sign
       - *launch

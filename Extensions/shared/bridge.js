@@ -12,6 +12,36 @@ const cleaned = text => typeof text === 'string' ? text.trim().slice(0, 160) : '
 const isRequest = msg => typeof msg?.request === 'string' && msg.request.length > 0 && msg.request.length <= 200;
 const ignore = () => {};
 
+function isVersion(value) {
+  if (typeof value !== 'string' || value.length > 17 || value === '0.0.0') return false;
+  const parts = value.split('.');
+  return parts.length === 3 && parts.every(p => /^(0|[1-9][0-9]{0,4})$/.test(p) && Number(p) <= 65535);
+}
+
+// Only the fixed load directory has this local marker. Start alongside storage
+// discovery and bound both the fetch and body read before opening a native port.
+async function managedFolder(runtime, side, clock, fetchResource) {
+  let timer;
+  try {
+    const url = runtime.getURL('twinsync-managed.json');
+    if (!url.startsWith(side === 'chrome' ? 'chrome-extension://' : 'moz-extension://')) return false;
+    const controller = new AbortController();
+    const timeout = new Promise(resolve => {
+      timer = clock.setTimeout(() => { resolve(false); controller.abort(); }, 250);
+    });
+    const response = fetchResource(url, {
+      redirect: 'error', cache: 'no-store', signal: controller.signal
+    }).then(async r => {
+      if (!r.ok || r.redirected) return false;
+      const marker = '{"managed":true}';
+      const bytes = await r.arrayBuffer();
+      return bytes.byteLength === marker.length && new TextDecoder().decode(bytes) === marker;
+    });
+    return await Promise.race([response, timeout]);
+  } catch { return false; }
+  finally { clock.clearTimeout(timer); }
+}
+
 async function saveInstance(local) {
   const id = crypto.randomUUID();
   await local.set({ instance: id });
@@ -24,10 +54,14 @@ export function startBridge(api, clock = {
   setTimeout: globalThis.setTimeout.bind(globalThis),
   clearTimeout: globalThis.clearTimeout.bind(globalThis),
   now: Date.now
-}) {
+}, fetchResource = (...args) => globalThis.fetch(...args)) {
   const side = api.runtime.id === ZEN_ID ? 'zen' : api.runtime.id === CHROME_ID ? 'chrome' : null;
   if (!side) throw new Error('扩展编号不匹配，请重新安装双栖扩展。');
   const { runtime, bookmarks, alarms } = api;
+  const extensionVersion = runtime.getManifest().version;
+  const reloads = new Set();
+  let managed;
+  let inFlight = 0;
   const browser = side === 'chrome' ? 'Chrome' : 'Zen';
   const unlock = `请在 ${browser} 中完成解锁，确认书签页可用后重新连接。`;
   let cachedID, savingID;
@@ -44,10 +78,19 @@ export function startBridge(api, clock = {
 
   const paired = c => !!c && c === connection && c.paired && !c.invalid;
   const popupState = () => ({
-    side, phase, detail, paired: paired(connection), busy: !!connection?.jobs,
+    side, phase, detail, extensionVersion, managed, paired: paired(connection),
+    busy: !!connection?.jobs || importing, reloading: !!connection?.reloading,
     notice: notice?.message || '', tone: notice?.tone || 'muted',
     pending: !!pending, instance: connection?.instance?.slice(0, 8) || ''
   });
+
+  // Old browser API calls can outlive their port, pairing or authorization.
+  // Even after a reconnect, wait for these calls to settle before reloading.
+  async function track(task) {
+    inFlight++;
+    try { await task(); }
+    finally { inFlight--; }
+  }
 
   function badge() {
     const bad = phase === 'offline' || notice?.tone === 'warn';
@@ -80,6 +123,7 @@ export function startBridge(api, clock = {
     if (!c || connection !== c) return;
     connection = null;
     clock.clearTimeout(c.handshake);
+    clock.clearTimeout(c.reloadTimer);
     clock.clearTimeout(debounced);
     dirty = false;
     endRequest();
@@ -135,12 +179,15 @@ export function startBridge(api, clock = {
     waitFor(c, `正在读取 ${browser} 的扩展存储…` + reminder, failure);
     inform();
     try {
+      const marker = managedFolder(runtime, side, clock, fetchResource).then(value => {
+        if (connection === c) managed = value;
+      });
       const instance = await instanceID(c);
       if (connection !== c) return;
       cachedID = instance;
       failure = '无法读取书签目录。' + unlock;
       waitFor(c, `正在读取 ${browser} 的书签目录…` + reminder, failure);
-      const roots = await discoverRoots(bookmarks, side);
+      const [roots] = await Promise.all([discoverRoots(bookmarks, side), marker]);
       if (connection !== c) return;
       // The native host also has a deadline for hello. Open it only once
       // the browser has supplied everything needed for the first frame.
@@ -149,7 +196,8 @@ export function startBridge(api, clock = {
       c.port.onDisconnect.addListener(() => onDisconnect(c));
       c.port.onMessage.addListener(message => receive(c, message));
       Object.assign(c, { instance, roots });
-      if (post(c, { type: 'hello', side, instance, roots }) && connection === c && phase === 'linking') {
+      if (post(c, { type: 'hello', side, instance, roots, extensionVersion, managed }) &&
+          connection === c && phase === 'linking') {
         waitFor(c, '正在连接本机双栖…', '本机双栖未响应，正在自动重连。');
       }
     } catch {
@@ -224,6 +272,39 @@ export function startBridge(api, clock = {
     inform(ok ? '已填入，请核对后自行登录。' : reason, ok ? 'ok' : 'warn');
   }
 
+  function reload(c, { request, fromVersion, targetVersion }) {
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(request)) return;
+    const key = request.toLowerCase();
+    if (reloads.has(key)) return;
+    const refuse = message => post(c, { type: 'reloadResult', request, ok: false, message });
+    // Keep declined requests consumed across re-pairing and reconnects, too.
+    if (reloads.size >= 1024) return refuse('本次扩展运行期间的重载请求过多。');
+    reloads.add(key);
+    if (!paired(c) || !managed) return refuse('请在双栖中核对扩展的加载目录和配对状态。');
+    if (!isVersion(fromVersion) || fromVersion !== extensionVersion ||
+        !isVersion(targetVersion) || targetVersion === extensionVersion) {
+      return refuse('扩展版本不匹配，请重新核对。');
+    }
+    if (c.reloading || c.jobs || inFlight || pending || importing || dirty) {
+      return refuse('扩展有操作或书签通知尚未完成，请稍后重试。');
+    }
+    // No await or scheduled reload between the idle check and runtime.reload().
+    // The browser may tear down the port before the receipt arrives. Only a
+    // fresh hello can confirm which version actually started.
+    c.reloading = true;
+    try { runtime.reload(); }
+    catch {
+      c.reloading = false;
+      return refuse('浏览器未能重载扩展，请在扩展管理页中核对。');
+    }
+    c.reloadTimer = clock.setTimeout(() => {
+      if (connection !== c) return;
+      c.reloading = false;
+      inform('扩展仍在运行，请核对当前版本。', 'warn');
+    }, 5000);
+    post(c, { type: 'reloadResult', request, ok: true });
+  }
+
   function receive(c, message) {
     if (connection !== c || !c.instance || c.invalid || !message || typeof message !== 'object') return;
     if (message.type === 'status' && typeof message.paired === 'boolean') {
@@ -238,6 +319,13 @@ export function startBridge(api, clock = {
       return;
     }
     if (!isRequest(message)) return;
+    if (message.type === 'reloadExtension') return reload(c, message);
+    if (c.reloading) {
+      if (message.type === 'read' || message.type === 'apply') {
+        post(c, { type: 'error', request: message.request, message: '扩展正在重载，请重新连接后再预览。' });
+      }
+      return;
+    }
     if (message.type === 'read' || message.type === 'apply') {
       // Suppress repeated recent write requests. If a receipt goes missing,
       // the native app must re-read the tree before offering a fresh plan.
@@ -248,12 +336,12 @@ export function startBridge(api, clock = {
       }
       const epoch = c.epoch;
       c.jobs++;
-      c.queue = c.queue.then(() => bookmarkJob(c, message, epoch)).catch(ignore).finally(() => {
+      c.queue = c.queue.then(() => track(() => bookmarkJob(c, message, epoch))).catch(ignore).finally(() => {
         c.jobs--;
         if (c === connection && dirty) changed();
       });
     } else if (message.type === 'credential') {
-      acceptCredential(c, message).catch(ignore);
+      track(() => acceptCredential(c, message)).catch(ignore);
     } else if (message.type === 'result' && pending?.request === message.request && !pending.finishing) {
       endRequest();
       inform(cleaned(message.message) || '双栖已处理本次请求。');
@@ -297,6 +385,7 @@ export function startBridge(api, clock = {
 
   async function popup(message) {
     const c = connection;
+    if (c?.reloading) return popupState();
     if (message.action === 'reconnect') {
       if (pending || c?.jobs) inform('当前操作完成后即可重连。');
       else {
@@ -310,7 +399,7 @@ export function startBridge(api, clock = {
         if (importing) inform('正在导入书签，请稍后刷新。');
         else if (post(c, { type: 'changed' })) inform('已通知双栖刷新书签。', 'ok');
       } else if (message.action === 'fill' || message.action === 'manage') {
-        await requestVault(c, message.action, message.context);
+        await track(() => requestVault(c, message.action, message.context));
       }
     }
     return popupState();

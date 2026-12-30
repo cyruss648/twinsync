@@ -30,7 +30,9 @@ extension AppModel {
         } catch { self.error = error.localizedDescription }
     }
     func updateRegistration() {
+        let previous = installed
         installed = Set(Side.allCases.filter { registration.installed($0) })
+        extensions.registrationChanged(from: previous, to: installed)
         let revoked = sessions.filter { !installed.contains($0.side) }
         revoked.forEach { $0.close() }
         if installed.isEmpty { server = nil }
@@ -77,6 +79,7 @@ extension AppModel {
             item.status(paired: active, message: active ? "已连接。请在双栖中预览并确认书签变更。" : "请在双栖中核对配置编号并配对。")
         }
         objectWillChange.send()
+        extensions.sessionsChanged()
     }
     func accept(_ session: BrowserSession) {
         guard installed.contains(session.side), !demo, sessions.count < 12 else { session.close(); return }
@@ -93,13 +96,15 @@ extension AppModel {
     func received(_ session: BrowserSession, message: FromExtension) {
         guard session === pairedSession(session.side), session.paired else { return }
         switch message.type {
+        case "reloadResult":
+            extensions.acknowledged(message, by: session)
         case "changed":
             dirty.insert(session.side)
         case "manage", "fill":
             guard let origin = message.origin, let request = message.request,
                   UUID(uuidString: request) != nil, let secure = try? Vault.normalizedSecureOrigin(for: origin),
                   origin == secure else { return }
-            guard !busy, context == nil, panel == nil, fill == nil, confirmation == nil, !openExample else {
+            guard !busy, !extensions.reloading(session.side), context == nil, panel == nil, fill == nil, confirmation == nil, !openExample else {
                 session.result(request, "请先完成当前操作，再重新请求。")
                 return
             }
@@ -123,6 +128,7 @@ extension AppModel {
         guard sessions.filter({ $0.instance == session.instance && $0.side == session.side }).count == 1 else {
             throw Problem("多个配置使用相同编号，请只保留一个连接再试。")
         }
+        let changedProfile = state.links[session.side]?.instance != session.instance
         var next = state
         if next.links[session.side]?.rebound(instance: session.instance, roots: session.roots) != link {
             next.clearBinding(session.side)
@@ -130,6 +136,7 @@ extension AppModel {
         }
         next.log(.setup, "已确认 \(session.side.title) 的配置和书签范围")
         try persist(next)
+        if changedProfile { extensions.resetConnection(session.side) }
         refreshSessions()
     }
     func unpair(_ side: Side) throws {
@@ -140,10 +147,11 @@ extension AppModel {
         try persist(next)
         if fill?.session.side == side { cancelFill() }
         dirty.remove(side)
+        extensions.resetConnection(side)
         refreshSessions()
     }
     func makeDirectPlan(_ side: Side, backup: BackupRef?, source: Side?) async throws -> DirectPlan {
-        guard let bound = state.links[side], let remote = pairedSession(side), remote.paired else {
+        guard !extensions.reloading(side), let bound = state.links[side], let remote = pairedSession(side), remote.paired else {
             throw Problem("请先完成 \(side.title) 配对，并保持浏览器在线。")
         }
         let revision = state.catalogue.revision, generation = lockEpoch

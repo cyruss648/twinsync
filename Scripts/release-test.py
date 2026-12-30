@@ -7,6 +7,7 @@ from dataclasses import replace
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -29,7 +30,29 @@ PUB = base64.b64encode(b"x" * 32).decode()
 SIG = base64.b64encode(b"y" * 64).decode()
 REV = "4" * 40
 PREVIOUS_REV = "6" * 40
-EXAMPLE = r.Release("1.0.0", 1, datetime.date(2026, 12, 30), ("文案 <A> & B",), PUB, "A" * 64)
+ext = r.extensions
+
+
+def synthetic_extensions():
+    """Different browser versions and one pool of synthetic shared assets."""
+    root = r.ROOT / "Extensions"
+    source = {"shared/" + name: name.encode() for name in ext.FILES if name != "manifest.json"}
+    published = json.loads((root / ext.LEDGER).read_bytes())
+    history = {}
+    for side, version in (("chrome", "3.1.2"), ("zen", "1.10.0")):
+        history[side] = {v: published[side][v] for v in ext.LEGACY}
+        name = side + "/manifest.json"
+        manifest = json.loads((root / name).read_bytes())
+        manifest["version"] = version
+        source[name] = json.dumps(manifest).encode()
+        history[side][version] = {file: r.digest(source[ext.source_path(side, file)]) for file in ext.FILES}
+    source[ext.LEDGER] = json.dumps(history).encode()
+    return source
+
+
+EXTENSIONS = synthetic_extensions()
+EXAMPLE = r.Release("1.0.0", 1, datetime.date(2026, 12, 30), ("文案 <A> & B",), PUB, "A" * 64,
+                    ext.from_source(EXTENSIONS.__getitem__))
 CHANGELOG = "## 1.0.0 (1) · 2026-12-30\n\n- 合成样例\n"
 INFO = {"CFBundleIdentifier": r.BUNDLE, "CFBundleExecutable": "TwinSync", "CFBundlePackageType": "APPL",
         "LSMinimumSystemVersion": "14.0", "SUFeedURL": r.FEED, "SUPublicEDKey": PUB, "CFBundleVersion": "1",
@@ -56,10 +79,22 @@ class MetadataTests(unittest.TestCase):
         info = plistlib.loads((r.ROOT / "Resources/Info.plist").read_bytes())
         release = r.metadata("v" + info["CFBundleShortVersionString"])
         self.assertEqual(release.build, int(info["CFBundleVersion"]))
-        for path in ("package.json", "chrome/manifest.json", "zen/manifest.json"):
-            self.assertEqual(json.loads((r.ROOT / "Extensions" / path).read_bytes())["version"], release.version)
+        for side in ("chrome", "zen"):
+            version = json.loads((r.ROOT / "Extensions" / side / "manifest.json").read_bytes())["version"]
+            self.assertEqual(version, release.extensions.current(side))
         self.assertEqual(release.url(release.archive),
                          f"https://github.com/cyruss648/twinsync/releases/download/v{release.version}/TwinSync-{release.version}-macOS.zip")
+
+    def test_real_extension_build_installs_one_registry_and_two_browser_directories(self):
+        root = r.ROOT / "Extensions"
+        index = ext.from_source(lambda name: ext.read(root / name))
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "app with spaces/Contents/Resources/Extensions"
+            subprocess.run(["/bin/bash", root / "build.sh", dest], check=True, timeout=30,
+                           env={"PATH": os.environ["PATH"], "TMPDIR": temp},
+                           stdin=subprocess.DEVNULL, capture_output=True)
+            ext.check_bundle(dest, index)
+            self.assertEqual((dest / ext.LEDGER).read_bytes(), (root / ext.LEDGER).read_bytes())
 
     def test_tag_and_metadata_fail_closed(self):
         self.assertEqual(r.check_info(INFO, EXAMPLE.tag), ("1.0.0", 1))
@@ -97,9 +132,46 @@ class MetadataTests(unittest.TestCase):
             self.assertEqual(r.source_commit(EXAMPLE.tag), REV)
             fetch.assert_not_called()
 
+    def test_both_offline_commands_check_the_same_immutable_predecessor(self):
+        candidate = replace(EXAMPLE, version="1.1.0", build=2, previous=(EXAMPLE.version, EXAMPLE.build))
+        for command in ("preflight", "check-history"):
+            with self.subTest(command=command), patch.object(sys, "argv", ["release.py", command, "--tag", candidate.tag]), \
+                    patch.object(r, "source_commit", return_value=REV) as source, \
+                    patch.object(r, "commit_of", return_value=REV) as head, \
+                    patch.object(r, "tagged_commit", return_value=PREVIOUS_REV) as tag, \
+                    patch.object(r, "git") as git, patch.object(r, "fetch") as fetch, \
+                    patch.object(r, "metadata", side_effect=[candidate, EXAMPLE]) as lookup, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                r.main()
+                if command == "preflight":
+                    source.assert_called_once_with(candidate.tag)
+                    head.assert_not_called()
+                else:
+                    head.assert_called_once_with("HEAD")
+                    source.assert_not_called()
+                tag.assert_called_once_with(EXAMPLE.tag)
+                git.assert_called_once_with("merge-base", "--is-ancestor", PREVIOUS_REV, REV)
+                lookup.assert_called_with(EXAMPLE.tag, revision=PREVIOUS_REV)
+                fetch.assert_not_called()
+
+    def test_pre_signing_rejects_missing_or_mismatched_history(self):
+        candidate = replace(EXAMPLE, version="1.1.0", build=3, previous=(EXAMPLE.version, EXAMPLE.build))
+        history = json.loads(EXAMPLE.extensions.raw)
+        history["zen"]["1.10.0"]["popup.js"] = "f" * 64
+        rewritten = ext.Index(json.dumps(history).encode())
+        with patch.object(r, "git"), patch.object(r, "metadata", return_value=EXAMPLE), \
+                patch.object(r, "tagged_commit", return_value=PREVIOUS_REV) as tag, patch.object(r, "fetch") as fetch:
+            for changed in (replace(candidate, previous=None), replace(candidate, previous=(EXAMPLE.version, 2)),
+                            replace(candidate, fingerprint="B" * 64), replace(candidate, extensions=rewritten)):
+                self.assertRaises(r.ReleaseError, r.check_history, changed, REV)
+            tag.side_effect = r.ReleaseError("missing tag")
+            self.assertRaises(r.ReleaseError, r.check_history, candidate, REV)
+            fetch.assert_not_called()
+
     def test_verify_uses_immutable_tag_contents_and_remote_sha_instead_of_head(self):
         data = {"CHANGELOG.md": CHANGELOG.encode(), "Resources/Info.plist": plistlib.dumps(INFO),
                 "Resources/ReleaseSigner.sha256": b"A" * 64}
+        data.update({"Extensions/" + path: value for path, value in EXTENSIONS.items()})
         def fake_git(command, *args):
             if command == "rev-parse":
                 self.assertEqual(args[-1], "refs/tags/v1.0.0^{commit}")
@@ -114,6 +186,7 @@ class MetadataTests(unittest.TestCase):
             r.verify_tag(EXAMPLE.tag)
             self.assertEqual(verify.call_args.args[1], REV)
             self.assertEqual(verify.call_args.args[0].changes, ("合成样例",))
+            self.assertEqual(verify.call_args.args[0].extensions.raw, EXTENSIONS[ext.LEDGER])
         with patch.object(r, "tagged_commit", return_value=REV), patch.object(r, "remote_commit", return_value=PREVIOUS_REV), \
                 patch.object(r, "verify_public") as verify:
             self.assertRaises(r.ReleaseError, r.verify_tag, EXAMPLE.tag)
@@ -121,7 +194,8 @@ class MetadataTests(unittest.TestCase):
 
     def test_changelog_increasing_without_history_leakage(self):
         new = "## 1.0.1 (2) · 2026-12-31\n\n- New only\n"
-        self.assertEqual(r.changelog(new + CHANGELOG, "1.0.1", 2)[1], ("New only",))
+        self.assertEqual(r.changelog(new + CHANGELOG, "1.0.1", 2)[1:], (("New only",), ("1.0.0", 1)))
+        self.assertIsNone(r.changelog(CHANGELOG, "1.0.0", 1)[2])
         for text in (CHANGELOG, new + CHANGELOG.replace("(1)", "(2)"), new + CHANGELOG.replace("1.0.0", "1.2.0"),
                      new.replace("12-31", "13-35") + CHANGELOG, new.replace("New only", "/Users/test") + CHANGELOG,
                      new.replace("- New only", "# unwanted") + CHANGELOG):
@@ -173,6 +247,23 @@ class MetadataTests(unittest.TestCase):
                 other.chmod(0o700)
                 self.assertRaises(r.ReleaseError, r.signer_path, root)
 
+    def test_workflow_attempt_only_alternates_between_two_hosted_macos_runners(self):
+        ci = (r.ROOT / ".github/workflows/ci.yml").read_text()
+        jobs = re.split(r"^  ([\w-]+):\n", ci.partition("\njobs:\n")[2], flags=re.M)
+        self.assertEqual(jobs[1::2], ["check", "release", "rehearse"])
+        check, release, rehearse = jobs[2::2]
+        match = re.search(r"^    runs-on: &macos >-\n((?:      .+\n)+)", check, re.M)
+        self.assertIsNotNone(match)
+        odd = " || ".join(f"endsWith(github.run_attempt, '{digit}')" for digit in "13579")
+        self.assertEqual(" ".join(match[1].split()), "${{ (" + odd + ") && 'macos-26-intel' || 'macos-26' }}")
+        self.assertEqual(ci.count("runs-on:"), 3)
+        self.assertEqual(ci.count("&macos"), 1)
+        for name, body in (("release", release), ("rehearse", rehearse)):
+            with self.subTest(job=name):
+                self.assertEqual(re.findall(r"^    runs-on: (.*)$", body, re.M), ["*macos"])
+        # A retry may switch hosts, never bypass checks or change signing rules.
+        self.assertEqual(ci.count("github.run_attempt"), 5)
+
     def test_workflow_scopes_secrets_and_launch_check(self):
         ci = (r.ROOT / ".github/workflows/ci.yml").read_text()
         check, rest = ci.split("\n  release:\n")
@@ -191,6 +282,7 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(ci.count("persist-credentials: false"), ci.count("uses: actions/checkout@"))
         order = [ci.index(text) for text in ("Scripts/check.sh",
                                               "git merge-base --is-ancestor HEAD refs/remotes/origin/main",
+                                              'release.py preflight --tag "$GITHUB_REF_NAME"',
                                               "Scripts/build.sh", "Scripts/sign.py", "Scripts/smoke.py",
                                               "release.py prepare", "release.py publish")]
         self.assertEqual(order, sorted(order))
@@ -227,7 +319,144 @@ class MetadataTests(unittest.TestCase):
         aliases = ["full_checkout", "stage", "sign", "launch", "prepare", "verify_packaged"]
         self.assertEqual(re.findall(r"^      - &(\w+)$", release, re.M), aliases)
         self.assertEqual(re.findall(r"^      - \*(\w+)$", rehearsal, re.M), aliases)
-        self.assertLess(rehearsal.index('git rev-parse HEAD'), rehearsal.index('- *stage'))
+        history = rehearsal.index('release.py check-history --tag "v$version"')
+        self.assertLess(rehearsal.index('git status --porcelain'), history)
+        self.assertLess(history, rehearsal.index('- *stage'))
+
+
+class ExtensionHistoryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        for name, data in EXTENSIONS.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        self.registry = self.root / ext.LEDGER
+
+    def change_version(self, side, version):
+        path = self.root / side / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["version"] = version
+        path.write_bytes(json.dumps(manifest).encode())
+
+    def test_independent_browser_versions_allow_a_single_manifest_to_advance(self):
+        self.assertEqual(ext.record(self.root).raw, EXTENSIONS[ext.LEDGER])
+        self.change_version("chrome", "3.1.3")
+        with self.assertRaises(ext.ExtensionError):
+            ext.from_source(lambda name: ext.read(self.root / name))
+        result = ext.record(self.root)
+        result.check_successor(EXAMPLE.extensions)
+        self.assertEqual(result.current("chrome"), "3.1.3")
+        self.assertEqual(result.current("zen"), "1.10.0")
+        self.assertEqual(result.history["zen"], EXAMPLE.extensions.history["zen"])
+        self.assertEqual(ext.record(self.root).raw, self.registry.read_bytes())
+        self.change_version("chrome", "3.1.2")
+        self.assertRaises(ext.ExtensionError, ext.record, self.root)
+        self.assertEqual(self.registry.read_bytes(), result.raw)
+
+    def test_shared_asset_changes_require_both_versions_and_no_partial_write(self):
+        (self.root / "shared/popup.js").write_bytes(b"changed")
+        self.assertRaises(ext.ExtensionError, ext.record, self.root)
+        self.change_version("chrome", "3.1.3")
+        self.assertRaises(ext.ExtensionError, ext.record, self.root)
+        self.assertEqual(self.registry.read_bytes(), EXTENSIONS[ext.LEDGER])
+        self.change_version("zen", "1.11.0")
+        result = ext.record(self.root)
+        result.check_successor(EXAMPLE.extensions)
+        self.assertEqual(result.current("zen"), "1.11.0")
+        for side in ext.SIDES:
+            self.assertEqual(result.history[side][result.current(side)]["popup.js"], r.digest(b"changed"))
+
+    def test_strict_index_schema_and_published_history(self):
+        raw = EXTENSIONS[ext.LEDGER]
+        for malformed in (b"{}", b"[]", b'{"chrome":{},' + raw[1:],
+                          raw.replace(b'"manifest.json":', b'"other.json":', 1)):
+            self.assertRaises(ext.ExtensionError, ext.Index, malformed)
+        for value in ("A" * 64, "a" * 63, [], False):
+            history = json.loads(raw)
+            history["chrome"]["3.1.2"]["manifest.json"] = value
+            self.assertRaises(ext.ExtensionError, ext.Index, json.dumps(history).encode())
+        for version in ext.LEGACY:
+            history = json.loads(raw)
+            history["zen"][version]["background.js"] = "a" * 64
+            self.assertRaises(ext.ExtensionError, ext.Index, json.dumps(history).encode())
+            del history["zen"][version]
+            self.assertRaises(ext.ExtensionError, ext.Index, json.dumps(history).encode())
+
+    def test_manifest_identity_and_numeric_versions_are_required(self):
+        for side in ext.SIDES:
+            for bad in ("01.0.0", "65536.0.0", "0.0.0", "2.3.4\n", "../3", True, None):
+                self.change_version(side, bad)
+                self.assertRaises(ext.ExtensionError, ext.record, self.root)
+            name = side + "/manifest.json"
+            (self.root / name).write_bytes(EXTENSIONS[name])
+        (self.root / "zen/manifest.json").write_bytes(EXTENSIONS["chrome/manifest.json"])
+        self.assertRaises(ext.ExtensionError, ext.record, self.root)
+        self.assertEqual(self.registry.read_bytes(), EXTENSIONS[ext.LEDGER])
+
+    def test_registry_must_keep_the_previous_release_and_only_add_the_actual_version(self):
+        old = EXAMPLE.extensions
+        for change in ("modify", "delete", "insert"):
+            data = json.loads(old.raw)
+            records = data["chrome"]
+            records["4.0.0"] = dict(records["3.1.2"])
+            if change == "modify":
+                records["3.1.2"]["popup.js"] = "b" * 64
+            elif change == "delete":
+                del records["3.1.2"]
+            else:
+                records["3.1.5"] = dict(records["3.1.2"])
+            candidate = ext.Index(json.dumps(data).encode())
+            self.assertRaises(ext.ExtensionError, candidate.check_successor, old)
+
+    def test_archived_extension_bytes_are_verified_without_extracting(self):
+        archive = self.root / "test.zip"
+        for invalid in (None, "missing-index", "altered", "extra"):
+            with zipfile.ZipFile(archive, "w") as stream:
+                prefix = r.APP + "/Contents/Resources/Extensions/"
+                if invalid != "missing-index":
+                    stream.writestr(prefix + ext.LEDGER, EXTENSIONS[ext.LEDGER])
+                for side in ext.SIDES:
+                    for name in ext.FILES:
+                        data = EXTENSIONS[ext.source_path(side, name)]
+                        if invalid == "altered" and name == "fill.js":
+                            data += b"!"
+                        stream.writestr(prefix + side + "/" + name, data)
+                if invalid == "extra":
+                    stream.writestr(prefix + "chrome/extra.js", b"extra")
+            if invalid:
+                self.assertRaises(ext.ExtensionError, ext.verify_archive, archive, EXAMPLE.extensions)
+            else:
+                actual = ext.verify_archive(archive, EXAMPLE.extensions)
+                self.assertEqual(actual.raw, EXAMPLE.extensions.raw)
+
+    def test_original_pre_registry_tag_and_archive_use_the_same_pinned_files(self):
+        # Only the test pin changes. Neither the old tree nor the ZIP has a ledger.
+        version = "1.0.2"
+        history = json.loads(EXTENSIONS[ext.LEDGER])
+        original = {}
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as stream:
+            for side in ext.SIDES:
+                self.change_version(side, version)
+                hashes = {}
+                for name in ext.FILES:
+                    data = (self.root / ext.source_path(side, name)).read_bytes()
+                    stream.writestr(f"{r.APP}/Contents/Resources/Extensions/{side}/{name}", data)
+                    hashes[name] = r.digest(data)
+                history[side][version] = original[side] = hashes
+        pin = r.digest(json.dumps(original, sort_keys=True, separators=(",", ":")).encode())
+        self.registry.unlink()
+        with patch.dict(ext.LEGACY, {version: pin}):
+            expected = ext.Index(json.dumps(history).encode())
+            tagged = ext.from_source(lambda name: ext.read(self.root / name), legacy=version)
+            expected.check_successor(tagged)
+            self.assertIsNone(tagged.raw)
+            self.assertEqual(ext.verify_archive(archive, expected).history, tagged.history)
+            (self.root / "shared/fill.js").write_bytes(b"changed")
+            self.assertRaises(ext.ExtensionError, ext.from_source, lambda name: ext.read(self.root / name), legacy=version)
 
 
 class ArchiveTests(unittest.TestCase):
@@ -246,6 +475,12 @@ class ArchiveTests(unittest.TestCase):
         manifest.parent.mkdir()
         manifest.write_bytes(b"synthetic")
         manifest.chmod(0o644)
+        assets = contents / "Resources/Extensions"
+        for side in ext.SIDES:
+            (assets / side).mkdir(parents=True)
+            for name in ext.FILES:
+                (assets / side / name).write_bytes(EXTENSIONS[ext.source_path(side, name)])
+        (assets / ext.LEDGER).write_bytes(EXTENSIONS[ext.LEDGER])
         framework = contents / "Frameworks/Sparkle.framework"
         (framework / "Versions/B/Resources").mkdir(parents=True)
         (framework / "Versions/B/Resources/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": r.SPARKLE}))
@@ -253,6 +488,24 @@ class ArchiveTests(unittest.TestCase):
         (framework / "Versions/Current").symlink_to("B")
         (framework / "Resources").symlink_to("Versions/Current/Resources")
         (framework / "Sparkle").symlink_to("Versions/Current/Sparkle")
+
+    def test_release_verifies_installed_extension_files_and_exact_ledger(self):
+        root = self.app / "Contents/Resources/Extensions"
+        ext.check_bundle(root, EXAMPLE.extensions)
+        for name in (ext.LEDGER, "chrome/manifest.json", "zen/popup.js"):
+            path = root / name
+            data = path.read_bytes()
+            for replacement in (None, data + b" "):
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(replacement)
+                with patch.object(r, "run") as external:
+                    self.assertRaises(r.ReleaseError, r.check_app, self.app, EXAMPLE, REV)
+                    external.assert_not_called()
+            path.write_bytes(data)
+        (root / "chrome/extra.js").write_bytes(b"extra")
+        self.assertRaises(ext.ExtensionError, ext.check_bundle, root, EXAMPLE.extensions)
 
     def test_real_zip_roundtrip_with_synthetic_app_and_mocked_signatures(self):
         if not Path("/usr/bin/ditto").exists():
@@ -475,7 +728,7 @@ class PublicationTests(unittest.TestCase):
                         {"name": name, "state": "uploaded", "size": len(data), "digest": "sha256:" + r.digest(data)}
                         for name, data in files.items()]}
         self.server.older.append(previous)
-        self.publisher.release = replace(EXAMPLE, build=2)
+        self.publisher.release = replace(EXAMPLE, build=2, previous=(prior.version, prior.build))
         self.publisher.files = sample_files(self.publisher.release)
         return prior, files
 
@@ -493,6 +746,30 @@ class PublicationTests(unittest.TestCase):
             with patch.object(r, "metadata", return_value=prior):
                 self.assertRaises(r.ReleaseError, self.publisher.publish)
             verify.assert_called_once()
+            self.assertFalse(self.server.writes)
+
+    def test_history_rewrite_is_rejected_before_any_draft_or_attachment_write(self):
+        prior, _ = self.previous()
+        history = json.loads(prior.extensions.raw)
+        history["chrome"]["3.1.2"]["popup.css"] = "0" * 64
+        rewritten = ext.Index(json.dumps(history).encode())
+        self.publisher.release = replace(self.publisher.release, extensions=rewritten)
+        with patch.object(r, "tagged_commit", return_value=PREVIOUS_REV), patch.object(r, "git"), \
+                patch.object(r, "metadata", return_value=prior), patch.object(r, "verify_public") as verify:
+            with self.assertRaisesRegex(r.ReleaseError, "扩展记录"):
+                self.publisher.publish()
+            verify.assert_not_called()
+            self.assertFalse(self.server.writes)
+
+    def test_older_changelog_entry_cannot_override_the_actual_public_release(self):
+        prior, _ = self.previous()
+        self.publisher.release = replace(self.publisher.release, previous=("0.8.0", 1))
+        with patch.object(r, "tagged_commit", return_value=PREVIOUS_REV) as tag, patch.object(r, "git"), \
+                patch.object(r, "metadata", return_value=prior), patch.object(r, "verify_public") as verify:
+            with self.assertRaisesRegex(r.ReleaseError, "CHANGELOG"):
+                self.publisher.publish()
+            tag.assert_called_once_with(prior.tag)
+            verify.assert_not_called()
             self.assertFalse(self.server.writes)
 
     def test_previous_signed_release_verified_before_new_draft(self):

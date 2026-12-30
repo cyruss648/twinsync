@@ -111,7 +111,10 @@ struct MainWindow: View {
         }
         .tint(Color.iris)
         .environment(\.locale, Locale(identifier: "zh_CN"))
-        .onReceive(Timer.publish(every: 4, on: .main, in: .common).autoconnect()) { _ in model.checkTimeout() }
+        .onReceive(Timer.publish(every: 4, on: .main, in: .common).autoconnect()) { _ in
+            model.checkTimeout()
+            model.extensions.tick()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             if model.page == .vault { model.touch() }
         }

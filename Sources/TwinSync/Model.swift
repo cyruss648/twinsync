@@ -162,6 +162,7 @@ final class AppModel: ObservableObject {
     var store: LibraryStore?
     var server: BridgeServer?
     lazy var updates = UpdateCenter()
+    let extensions: BrowserExtensions
     var context: LAContext?
     @Published var lockEpoch = UUID()
     var publication = PublicationGuard()
@@ -185,8 +186,10 @@ final class AppModel: ObservableObject {
     var canPresent: Bool { writable && panel == nil && confirmation == nil && fill == nil && !openExample && context == nil }
     var recentBrowser: VaultBrowser = .chrome
 
-    init(demo: Bool = false, directory: URL = Identity.directory, listen: Bool = true) {
+    init(demo: Bool = false, directory: URL = Identity.directory, listen: Bool = true,
+         extensions: BrowserExtensions? = nil) {
         self.demo = demo
+        self.extensions = extensions ?? BrowserExtensions()
         self.vault = demo ? Vault.inMemory() : Vault()
         self.privateFile = demo ? nil : PrivateIndexFile(directory: directory)
         if demo {
@@ -202,6 +205,7 @@ final class AppModel: ObservableObject {
                 updateRegistration()
                 startServerIfNeeded()
             }
+            if listen || extensions != nil { self.extensions.start(self) }
         } catch { fatal = error.localizedDescription }
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,

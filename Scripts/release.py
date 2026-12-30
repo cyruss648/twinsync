@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from email.utils import format_datetime
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -26,6 +27,12 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
+# The release commands run with Python -I. Load this adjacent module explicitly
+# so the caller's working directory never participates in import resolution.
+spec = importlib.util.spec_from_file_location("extension_versions", ROOT / "Scripts/extension_versions.py")
+extensions = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(extensions)
+
 REPO = "cyruss648/twinsync"
 WEB = f"https://github.com/{REPO}/releases"
 API = f"https://api.github.com/repos/{REPO}"
@@ -52,6 +59,13 @@ class ReleaseError(Exception):
 def require(ok, message):
     if not ok:
         raise ReleaseError(message)
+
+
+def check_extensions(operation, *args, **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except extensions.ExtensionError as error:
+        raise ReleaseError(str(error)) from None
 
 
 def digest(data):
@@ -86,6 +100,8 @@ class Release:
     changes: tuple[str, ...]
     public: str
     fingerprint: str
+    extensions: extensions.Index
+    previous: tuple[str, int] | None = None
 
     @property
     def tag(self):
@@ -150,21 +166,24 @@ def changelog(text, version, build):
         r"/Users/|/private/|/var/folders/|file://|-----BEGIN |github_pat_|gh[pousr]_[A-Za-z0-9]{20,}"
         r"|(?:SPARKLE_PRIVATE_KEY|MACOS_SIGNING_\w+)\s*=|<!--|[\x00-\x08\x0b-\x1f]", public, re.I),
         "发行说明过长，或可能包含本机路径、凭据、隐藏内容。请人工检查。")
-    return sections[0][2], changes
+    return sections[0][2], changes, sections[1][:2] if len(sections) > 1 else None
 
 
 def metadata(tag, root=ROOT, *, revision=None):
     def source(name):
         if revision is None:
-            return read(root / name)
+            return read(root / name, extensions.LIMIT if name.startswith("Extensions/") else MIB)
         return git("show", f"{checked_revision(revision)}:{name}")
 
     info = plistlib.loads(source("Resources/Info.plist"))
     version, build = check_info(info, tag)
-    date, changes = changelog(source("CHANGELOG.md").decode(), version, build)
+    date, changes, previous = changelog(source("CHANGELOG.md").decode(), version, build)
     fingerprint = source("Resources/ReleaseSigner.sha256").decode().strip()
     require(re.fullmatch("[A-F0-9]{64}", fingerprint), "发行证书指纹必须为 64 位大写 SHA-256。")
-    return Release(version, build, date, changes, info["SUPublicEDKey"], fingerprint)
+    # Read historical files from that exact tag's Git tree, not the working tree.
+    legacy = version if revision is not None and version in extensions.LEGACY else None
+    index = check_extensions(extensions.from_source, lambda name: source("Extensions/" + name), legacy=legacy)
+    return Release(version, build, date, changes, info["SUPublicEDKey"], fingerprint, index, previous)
 
 
 def run(args, *, data=None, cwd=None, message="本地发行工具运行失败。"):
@@ -207,6 +226,29 @@ def source_commit(tag):
     return commit
 
 
+def check_predecessor(release, commit, tag, prior_commit):
+    git("merge-base", "--is-ancestor", prior_commit, commit)
+    prior = metadata(tag, revision=prior_commit)
+    require(release.previous == (prior.version, prior.build),
+            "CHANGELOG.md 中的上一正式版与对应标签的版本或构建号不一致。")
+    require(prior.public == release.public and prior.fingerprint == release.fingerprint,
+            "上版 Sparkle 公钥或应用签名证书变化，已阻止可能中断升级的发布。")
+    check_extensions(release.extensions.check_successor, prior.extensions)
+    return prior
+
+
+def check_history(release, commit):
+    # This offline check uses the previous release section, never a directory
+    # supplied by the caller. Publishing still identifies the real GitHub release.
+    if release.previous is None:
+        require(release.build == 1, "缺少上一正式版本的更新记录。")
+        return
+    tag = "v" + release.previous[0]
+    previous = tagged_commit(tag)
+    check_predecessor(release, commit, tag, previous)
+    print(f"已离线核对上一正式版 {tag} 的签名身份及扩展记录。")
+
+
 def check_app(app, release, commit, *, previous=False):
     require(app.name == APP and app.is_dir() and not app.is_symlink(), "必须选择单独的 TwinSync.app。")
     for path in app.rglob("*"):
@@ -237,6 +279,7 @@ def check_app(app, release, commit, *, previous=False):
         require(not any(marker in binary_data for marker in
                         (b"/Users/", b"/var/folders/", b"/private/tmp/", b"Intermediates.noindex/")),
                 "发布程序中包含构建路径，请先清除调试映射。")
+    check_extensions(extensions.check_bundle, contents / "Resources/Extensions", release.extensions)
     for binary in (contents / "MacOS/TwinSync", bridge, framework / "Sparkle"):
         arches = run(["/usr/bin/lipo", "-archs", binary], message="无法读取二进制架构。").decode().split()
         require(set(arches) == {"arm64", "x86_64"}, "主程序、桥接程序及 Sparkle 都必须支持两个架构。")
@@ -576,11 +619,8 @@ class Publisher:
         tag = previous["tag_name"]
         commit = tagged_commit(tag)
         require(remote_commit(tag, self.get) == commit, "上版远端标签的提交与本地不一致。")
-        git("merge-base", "--is-ancestor", commit, self.commit)
-        prior = metadata(tag, revision=commit)
-        require(prior.title == previous["name"] and prior.public == self.release.public
-                and prior.fingerprint == self.release.fingerprint,
-                "上版发行身份、Sparkle 公钥或应用签名证书变化，已阻止可能中断升级的发布。")
+        prior = check_predecessor(self.release, self.commit, tag, commit)
+        require(prior.title == previous["name"], "上版发行身份与正式标签不一致。")
         # A repository pin alone does not prove that the actual installed version used it.
         verify_public(prior, commit, previous=previous)
         return commit
@@ -710,7 +750,7 @@ def verify_tag(tag):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("preflight", "prepare", "publish", "verify"):
+    for action in ("check-history", "preflight", "prepare", "publish", "verify"):
         command = commands.add_parser(action)
         command.add_argument("--tag", required=True)
         if action == "prepare":
@@ -724,8 +764,10 @@ def main():
     release = metadata(args.tag)
     if args.action == "prepare":
         prepare(args.app, args.out.absolute(), release)
-    elif args.action == "preflight":
-        print(release.title, source_commit(args.tag))
+    elif args.action in ("preflight", "check-history"):
+        commit = source_commit(args.tag) if args.action == "preflight" else commit_of("HEAD")
+        check_history(release, commit)
+        print(release.title, commit if args.action == "preflight" else f"候选工作区基于 {commit}")
     elif args.action == "publish":
         commit = source_commit(args.tag)
         files = verify_files(args.out.absolute(), release, commit)

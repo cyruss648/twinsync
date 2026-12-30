@@ -16,7 +16,7 @@ struct ConnectPage: View {
             VStack(alignment: .leading, spacing: 17) {
                 Hint(text: "可选功能。可直接核对资料库与一个浏览器的书签，在你确认后写入。密码只按请求填入当前 HTTPS 页面，内置密码库仍使用 CSV。", icon: "puzzlepiece.extension", color: .iris)
                 ForEach(Side.allCases) { side in
-                    ConnectionCard(model: model, side: side, copied: $copied)
+                    ConnectionCard(model: model, manager: model.extensions, side: side, copied: $copied)
                 }
                 HStack(alignment: .top, spacing: 12) {
                     Glyph(name: "shield.lefthalf.filled", tint: .ocean)
@@ -27,7 +27,11 @@ struct ConnectPage: View {
                 }
             }.padding(.horizontal, 28).padding(.bottom, 25)
         }.disabled(model.busy)
-            .onAppear { model.updateRegistration(); model.startServerIfNeeded() }
+            .onAppear {
+                model.updateRegistration()
+                model.startServerIfNeeded()
+                model.extensions.request(Set(Side.allCases))
+            }
             .task(id: copied?.id) {
                 guard let id = copied?.id else { return }
                 do { try await Task.sleep(for: .seconds(3)) } catch { return }
@@ -38,6 +42,7 @@ struct ConnectPage: View {
 
 private struct ConnectionCard: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var manager: BrowserExtensions
     var side: Side
     @Binding var copied: CopyReceipt?
     @State private var location: Location?
@@ -65,8 +70,7 @@ private struct ConnectionCard: View {
         instructionsVisible = true
         copied = nil
         location = nil
-        do {
-            let url = try ExtensionFiles.prepare(side, resources: Bundle.main.resourceURL)
+        model.extensions.perform(.locate, side: side) { url in
             switch action {
             case .copy:
                 let ok = copyText(url.path)
@@ -83,17 +87,16 @@ private struct ConnectionCard: View {
                     location = Location(url: url, message: "无法打开访达，请使用「复制加载路径」", warning: true)
                 }
             }
-        } catch {
-            model.error = error.localizedDescription
         }
     }
 
     private var installation: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(side == .chrome ?
-                 "1. 登记连接后，在 Chrome 打开下方地址，开启“开发者模式”。\n2. 点“加载已解压的扩展程序”，选择整个 chrome 文件夹。" :
+                 "1. 登记连接后，在 Chrome 打开下方地址，开启并保持“开发者模式”。\n2. 点“加载已解压的扩展程序”，选择整个 chrome 文件夹。" :
                  "1. 登记连接后，在 Zen 打开下方地址，点“临时载入附加组件”。\n2. 选择 zen 文件夹中的 manifest.json。重启 Zen 后需重新载入。")
                 .note()
+            Text("请直接选择 current 中的原件并保留该目录。加载副本无法随应用更新。若从旧路径切换后配置编号变化，需重新配对。").note()
             HStack(spacing: 8) {
                 Text(internalPage).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
                 IconButton(title: "复制浏览器页面地址", symbol: copied?.text == internalPage ? "checkmark" : "doc.on.doc", color: .iris) {
@@ -104,11 +107,11 @@ private struct ConnectionCard: View {
                 }
                 Spacer(minLength: 4)
                 Button("复制加载路径") { locate(.copy) }
-                    .buttonStyle(.smallAction).help("复制 \(targetName) 的完整路径，在浏览器文件选择窗口按 ⇧⌘G 粘贴。")
+                    .buttonStyle(.smallAction).help("复制 \(targetName)的完整路径，在浏览器文件选择窗口按 ⇧⌘G 粘贴。")
                 Button(side == .chrome ? "定位扩展文件夹" : "定位 manifest.json") { locate(.reveal) }
                     .buttonStyle(.smallAction).help("在访达中显示 \(targetName)，不更改剪贴板。")
             }
-            if let location {
+            if let location, manager[side].problem == nil {
                 let didCopy = copied?.text == location.url.path
                 DividerLine()
                 Label(didCopy ? "已复制 \(targetName)的路径" : location.message,
@@ -128,6 +131,8 @@ private struct ConnectionCard: View {
         let ready = model.installed.contains(side)
         let peers = model.sessions.filter { $0.side == side }
         let linked = model.pairedSession(side)
+        let singlePair = linked != nil && peers.count == 1
+        let waiting = manager.reloading(side)
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 11) {
                 BrowserIcon(browser: side.browser, size: 43)
@@ -138,13 +143,19 @@ private struct ConnectionCard: View {
                             color: linked != nil ? .ocean : ready ? .ember : .quiet)
                         if model.dirty.contains(side) { Tag(text: "书签有变化", color: .iris) }
                     }
-                    if let last = model.state.lastSync[side.rawValue] {
+                    if singlePair, let linked {
+                        let detail = model.state.lastSync[side.rawValue].map { "上次核验 \($0.shortLabel)" } ?? "范围已确认"
+                        Text("配置 \(linked.instance.prefix(8))  ·  \(detail)").note()
+                    } else if let last = model.state.lastSync[side.rawValue] {
                         Text("上次核验  \(last.shortLabel)").note()
                     } else if let link = model.state.links[side] {
                         Text("已记住配置 \(link.instance.prefix(8))").note()
                     } else { Text(side.browser.app == nil ? "未找到此浏览器" : "未建立书签对照记录").note() }
                 }
                 Spacer()
+                if singlePair, let linked {
+                    Button("设置范围") { model.panel = .pair(linked.id) }.buttonStyle(.smallAction)
+                }
                 if linked != nil {
                     Button { model.panel = .compare(side, nil, nil) } label: { Label("核对书签", systemImage: "arrow.triangle.2.circlepath") }.buttonStyle(.primary)
                 }
@@ -164,8 +175,8 @@ private struct ConnectionCard: View {
                         Button("移除本机连接", role: .destructive) { model.toggleRegistration(side) }
                     } label: { Image(systemName: "ellipsis.circle").font(.system(size: 16)) }.menuStyle(.borderlessButton).fixedSize()
                 }
-            }
-            if !peers.isEmpty {
+            }.disabled(waiting)
+            if !peers.isEmpty && !singlePair {
                 DividerLine()
                 ForEach(peers) { session in
                     HStack {
@@ -173,13 +184,13 @@ private struct ConnectionCard: View {
                         Text(session.paired ? "范围已确认" : "与扩展弹窗中的编号核对").note()
                         Spacer()
                         Button(session.paired ? "设置范围" : "选择并配对") { model.panel = .pair(session.id) }.buttonStyle(.smallAction)
-                    }
+                    }.disabled(waiting)
                 }
             }
-            if linked != nil {
-                Button(instructionsVisible ? "收起安装步骤" : "查看安装步骤") { instructionsVisible.toggle() }.buttonStyle(.lightAction)
-            }
-            if linked == nil || instructionsVisible { installation }
+            DividerLine()
+            ExtensionControls(manager: manager, side: side, registered: ready, session: linked,
+                              instructionsVisible: $instructionsVisible, reveal: { locate(.reveal) })
+            if (linked == nil && !waiting) || instructionsVisible { installation.disabled(waiting) }
         }.card()
     }
 }
