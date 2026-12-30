@@ -56,6 +56,8 @@ class MetadataTests(unittest.TestCase):
         info = plistlib.loads((r.ROOT / "Resources/Info.plist").read_bytes())
         release = r.metadata("v" + info["CFBundleShortVersionString"])
         self.assertEqual(release.build, int(info["CFBundleVersion"]))
+        for path in ("package.json", "chrome/manifest.json", "zen/manifest.json"):
+            self.assertEqual(json.loads((r.ROOT / "Extensions" / path).read_bytes())["version"], release.version)
         self.assertEqual(release.url(release.archive),
                          f"https://github.com/cyruss648/twinsync/releases/download/v{release.version}/TwinSync-{release.version}-macOS.zip")
 
@@ -173,8 +175,15 @@ class MetadataTests(unittest.TestCase):
 
     def test_workflow_scopes_secrets_and_launch_check(self):
         ci = (r.ROOT / ".github/workflows/ci.yml").read_text()
-        check, publish = ci.split("\n  release:\n")
+        check, rest = ci.split("\n  release:\n")
+        publish, rehearsal = rest.split("\n  rehearse:\n")
         self.assertNotIn("secrets.", check)
+        self.assertNotIn("environment:", check)
+        for scope in (publish, rehearsal):
+            self.assertIn("    environment:\n      name: signing\n      deployment: false", scope)
+        self.assertIn("workflow_dispatch:", check)
+        self.assertIn("github.event_name == 'push'", publish)
+        self.assertIn("contents: write", publish)
         self.assertIn("needs: check", publish)
         self.assertIn("github.ref_type == 'tag'", publish)
         self.assertIn("github.repository == 'cyruss648/twinsync'", publish)
@@ -185,7 +194,7 @@ class MetadataTests(unittest.TestCase):
                                               "Scripts/build.sh", "Scripts/sign.py", "Scripts/smoke.py",
                                               "release.py prepare", "release.py publish")]
         self.assertEqual(order, sorted(order))
-        steps = publish.split("      - name: ")
+        steps = re.split(r"\n      - (?:name: |&\w+\n        name: )", publish)
         for name, token in (("Scripts/sign.py", "MACOS_SIGNING_P12_BASE64"),
                             ("Scripts/sign.py", "MACOS_SIGNING_PASSWORD"),
                             ("release.py prepare", "SPARKLE_PRIVATE_KEY"), ("release.py publish", "GH_TOKEN")):
@@ -195,9 +204,30 @@ class MetadataTests(unittest.TestCase):
         self.assertIn("UNIVERSAL: '1'", stage)
         self.assertIn("CONFIGURATION: release", stage)
         self.assertIn("TWIN_BUILD_ROOT:", stage)
-        for step in (stage, next(step for step in steps if "Scripts/smoke.py" in step)):
+        launches = [step for step in steps if "Scripts/smoke.py" in step]
+        self.assertEqual(len(launches), 2)
+        self.assertIn("ditto -x -k", launches[-1])
+        self.assertIn('test -n "$MACOS_SIGNING_P12_BASE64"', publish)
+        self.assertIn('test -n "$MACOS_SIGNING_PASSWORD"', publish)
+        for step in (stage, *launches):
             self.assertNotIn("secrets.", step)
             self.assertNotIn("github.token", step)
+
+    def test_signing_rehearsal_only_runs_for_main_and_cannot_publish(self):
+        ci = (r.ROOT / ".github/workflows/ci.yml").read_text()
+        release, rehearsal = ci.split("\n  release:\n")[1].split("\n  rehearse:\n")
+        for rule in ("github.event_name == 'workflow_dispatch'", "github.ref == 'refs/heads/main'",
+                     "github.repository == 'cyruss648/twinsync'", "contents: read", "needs: check",
+                     'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
+                     'test "$(git rev-parse refs/remotes/origin/main)" = "$GITHUB_SHA"'):
+            self.assertIn(rule, rehearsal)
+        for forbidden in ("publish", "contents: write", "GH_TOKEN", "github.token", "upload-artifact",
+                          "git tag ", "git push", "secrets."):
+            self.assertNotIn(forbidden, rehearsal)
+        aliases = ["full_checkout", "stage", "sign", "launch", "prepare", "verify_packaged"]
+        self.assertEqual(re.findall(r"^      - &(\w+)$", release, re.M), aliases)
+        self.assertEqual(re.findall(r"^      - \*(\w+)$", rehearsal, re.M), aliases)
+        self.assertLess(rehearsal.index('git rev-parse HEAD'), rehearsal.index('- *stage'))
 
 
 class ArchiveTests(unittest.TestCase):

@@ -1,6 +1,7 @@
 name: TwinSync
 
 on:
+  workflow_dispatch:
   pull_request:
     branches: [main]
   push:
@@ -11,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: twinsync-${{ github.ref_type == 'tag' && 'release' || github.ref }}
+  group: twinsync-${{ github.event_name }}-${{ github.ref_type == 'tag' && 'release' || github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
@@ -32,12 +33,16 @@ jobs:
       github.event_name == 'push' && github.ref_type == 'tag' &&
       !github.event.deleted && github.repository == 'cyruss648/twinsync'
     needs: check
+    environment:
+      name: signing
+      deployment: false
     runs-on: macos-26
     timeout-minutes: 45
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &full_checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -46,7 +51,8 @@ jobs:
           set -euo pipefail
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           python3 -I -B Scripts/release.py preflight --tag "$GITHUB_REF_NAME"
-      - name: Stage the universal app without signing secrets
+      - &stage
+        name: Stage the universal app without signing secrets
         env:
           TWIN_STAGE_ONLY: '1'
           TWIN_BUILD_ROOT: ${{ runner.temp }}/twinsync-build
@@ -56,7 +62,8 @@ jobs:
           set -euo pipefail
           umask 022
           bash Scripts/build.sh "$RUNNER_TEMP/TwinSync.app"
-      - name: Sign the staged app
+      - &sign
+        name: Sign the staged app
         env:
           MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
           MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
@@ -65,18 +72,56 @@ jobs:
           test -n "$MACOS_SIGNING_P12_BASE64"
           test -n "$MACOS_SIGNING_PASSWORD"
           python3 -I -B Scripts/sign.py "$RUNNER_TEMP/TwinSync.app"
-      - name: Verify that the signed app can launch
+      - &launch
+        name: Verify that the signed app can launch
         run: python3 -I -B Scripts/smoke.py "$RUNNER_TEMP/TwinSync.app"
-      - name: Sign and independently verify the ZIP and appcast
+      - &prepare
+        name: Sign and independently verify the ZIP and appcast
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
           TWIN_BUILD_ROOT: ${{ runner.temp }}/twinsync-build
         run: |
-          python3 -I -B Scripts/release.py prepare --tag "$GITHUB_REF_NAME" \
+          set -euo pipefail
+          version="$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
+          python3 -I -B Scripts/release.py prepare --tag "v$version" \
             --app "$RUNNER_TEMP/TwinSync.app" --out "$RUNNER_TEMP/twinsync-release"
+      - &verify_packaged
+        name: Launch the verified app from the final ZIP
+        run: |
+          set -euo pipefail
+          version="$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
+          dest="$(mktemp -d "$RUNNER_TEMP/verify-release.XXXXXXXX")"
+          /usr/bin/ditto -x -k "$RUNNER_TEMP/twinsync-release/TwinSync-$version-macOS.zip" "$dest"
+          python3 -I -B Scripts/smoke.py "$dest/TwinSync.app"
       - name: Verify the draft, publish it and verify the public downloads
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 -I -B Scripts/release.py publish --tag "$GITHUB_REF_NAME" \
             --out "$RUNNER_TEMP/twinsync-release"
+
+  rehearse:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'cyruss648/twinsync'
+    needs: check
+    environment:
+      name: signing
+      deployment: false
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - *full_checkout
+      - name: Verify the exact main commit before signing
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse refs/remotes/origin/main)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+      - *stage
+      - *sign
+      - *launch
+      - *prepare
+      - *verify_packaged
