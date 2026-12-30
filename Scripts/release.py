@@ -712,18 +712,45 @@ class Publisher:
 
 def verify_public(release, commit, expected=None, *, previous=None):
     checked_revision(commit)
+    delays = (0, 2, 5, 10, 20, 40)
+    if expected is not None:
+        # Only an already published release gets the propagation window.
+        # One shared budget (377 s of sleeps), not one budget per attachment.
+        delays += (60, 70, 80, 90)
+    attempt = 0
+
+    def read_public(label, url, limit, reference=None):
+        try:
+            data = fetch(url, limit=limit)
+        except RequestError:
+            if expected is None:
+                raise
+            problem = f"{label} 未能完整读取。"
+        else:
+            if data == reference or (expected is None and reference is None):
+                return data
+            problem = (f"{label} 与本次发行内容不一致。" if expected is not None else
+                       "指定版本 appcast.xml 与 latest 更新目录不一致。")
+        if expected is not None and attempt < len(delays):
+            print(f"{problem} {delays[attempt]} 秒后重试公网读取（第 {attempt + 1}/{len(delays)} 次）。",
+                  file=sys.stderr)
+        raise RequestError(problem)
+
     def download():
+        nonlocal attempt
+        attempt += 1
         files = {}
-        # Anonymous, stable URL first. Never send a token to a CDN or trust an old cached feed.
-        latest = fetch(FEED, limit=MIB)
+        # Compare a complete set from one pass. Check the stable, anonymous
+        # latest feed first so a stale redirect never triggers a ZIP download.
+        latest = read_public("latest/appcast.xml", FEED, MIB,
+                             expected["appcast.xml"] if expected is not None else None)
         for name in ("appcast.xml", "SHA256SUMS", "RELEASE_NOTES.md", release.archive):
-            data = fetch(release.url(name), limit=256 * MIB if name == release.archive else MIB)
-            if (name == "appcast.xml" and data != latest) or (expected is not None and data != expected[name]):
-                raise RequestError("公网附件或 latest 更新目录与本次发行不一致。")
-            files[name] = data
+            reference = expected[name] if expected is not None else (latest if name == "appcast.xml" else None)
+            files[name] = read_public(f"指定版本 {name}", release.url(name),
+                                      256 * MIB if name == release.archive else MIB, reference)
         return files
 
-    files = retry_read(download, (0, 2, 5, 10, 20, 40))
+    files = retry_read(download, delays)
     if expected is None:
         if previous is not None:
             require(release_matches(previous, release, commit, files), "上版公开记录不对应目标提交。")
@@ -734,17 +761,35 @@ def verify_public(release, commit, expected=None, *, previous=None):
             verify_files(Path(tmp), release, commit, previous=previous is not None)
     print(f"已核验 {release.tag} 的四个公开文件及 latest 更新目录。")
     print(f"{WEB}/tag/{release.tag}")
+    return files
 
 
 def verify_tag(tag):
     # Resolve immutable tagged metadata, not whatever branch the caller has checked out.
     commit = tagged_commit(tag)
+
     def public_get(route):
         return retry_read(lambda: json_response(fetch(API + route)))
+
+    def latest():
+        remote = public_get("/releases/latest")
+        require(isinstance(remote, dict) and remote.get("tag_name") == tag
+                and remote.get("draft") is False and remote.get("prerelease") is False
+                and type(remote.get("id")) is int and remote["id"] > 0,
+                "GitHub Latest 未指向指定的正式版本。")
+        return remote
+
     require(remote_commit(tag, public_get) == commit, "本地与 GitHub 的目标标签提交不一致。")
     release = metadata(tag, revision=commit)
-    verify_public(release, commit)
+    before = latest()
+    files = verify_public(release, commit)
+    after = latest()
     require(remote_commit(tag, public_get) == commit and tagged_commit(tag) == commit, "下载期间标签已移动。")
+    require(before["id"] == after["id"], "下载期间 GitHub Latest 发行编号已变化。")
+    for remote in (before, after):
+        require(release_matches(remote, release, commit, files), "GitHub Latest 与标签或发行说明不一致。")
+        checked_assets(remote, files, complete=True)
+    print(f"已确认 GitHub Latest #{after['id']} 与 {tag} 的提交及附件摘要一致。")
 
 
 def main():

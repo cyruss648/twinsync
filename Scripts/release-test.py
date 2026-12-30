@@ -74,6 +74,13 @@ def sample_files(release=EXAMPLE):
     return items
 
 
+def sample_latest(files):
+    return {"id": 42, "tag_name": EXAMPLE.tag, "name": EXAMPLE.title, "draft": False,
+            "prerelease": False, "body": r.release_body(REV, files),
+            "assets": [{"name": name, "state": "uploaded", "size": len(data), "digest": "sha256:" + r.digest(data)}
+                       for name, data in files.items()]}
+
+
 class MetadataTests(unittest.TestCase):
     def test_current_release_inputs(self):
         info = plistlib.loads((r.ROOT / "Resources/Info.plist").read_bytes())
@@ -181,9 +188,17 @@ class MetadataTests(unittest.TestCase):
             self.assertEqual(commit, REV)
             return data[name]
         tag = {"ref": "refs/tags/v1.0.0", "object": {"type": "commit", "sha": REV}}
-        with patch.object(r, "git", side_effect=fake_git), patch.object(r, "fetch", return_value=json.dumps(tag).encode()), \
-                patch.object(r, "verify_public") as verify:
+        files = sample_files()
+        requests = []
+
+        def anonymous(url):
+            requests.append(url)
+            return json.dumps(sample_latest(files) if url == r.API + "/releases/latest" else tag).encode()
+
+        with patch.object(r, "git", side_effect=fake_git), patch.object(r, "fetch", side_effect=anonymous), \
+                patch.object(r, "verify_public", return_value=files) as verify:
             r.verify_tag(EXAMPLE.tag)
+            self.assertEqual(requests.count(r.API + "/releases/latest"), 2)
             self.assertEqual(verify.call_args.args[1], REV)
             self.assertEqual(verify.call_args.args[0].changes, ("合成样例",))
             self.assertEqual(verify.call_args.args[0].extensions.raw, EXTENSIONS[ext.LEDGER])
@@ -191,6 +206,34 @@ class MetadataTests(unittest.TestCase):
                 patch.object(r, "verify_public") as verify:
             self.assertRaises(r.ReleaseError, r.verify_tag, EXAMPLE.tag)
             verify.assert_not_called()
+
+    def test_verify_rejects_moved_remote_or_local_tag_after_download(self):
+        files = sample_files()
+        for local, remote in ((PREVIOUS_REV, REV), (REV, PREVIOUS_REV)):
+            with self.subTest(local=local), patch.object(r, "metadata", return_value=EXAMPLE), \
+                    patch.object(r, "tagged_commit", side_effect=[REV, local]), \
+                    patch.object(r, "remote_commit", side_effect=[REV, remote]), \
+                    patch.object(r, "fetch", return_value=json.dumps(sample_latest(files)).encode()), \
+                    patch.object(r, "verify_public", return_value=files) as verify:
+                with self.assertRaisesRegex(r.ReleaseError, "下载期间标签已移动"):
+                    r.verify_tag(EXAMPLE.tag)
+                verify.assert_called_once_with(EXAMPLE, REV)
+
+    def test_verify_rejects_stale_or_inconsistent_latest_api_before_and_after_download(self):
+        files = sample_files()
+        good = sample_latest(files)
+        wrong = sample_latest(files)
+        wrong["assets"][0]["digest"] = "sha256:" + "0" * 64
+        for delta in ({"id": 43}, {"tag_name": "v0.9.0"}, {"draft": True}, {"prerelease": True},
+                      {"assets": []}, {"body": "changed"}, wrong):
+            bad = {**good, **delta}
+            for pair in ((bad, good), (good, bad)):
+                with self.subTest(fields=list(delta), before=pair[0] is bad), \
+                        patch.object(r, "metadata", return_value=EXAMPLE), \
+                        patch.object(r, "tagged_commit", return_value=REV), patch.object(r, "remote_commit", return_value=REV), \
+                        patch.object(r, "fetch", side_effect=[json.dumps(record).encode() for record in pair]), \
+                        patch.object(r, "verify_public", return_value=files):
+                    self.assertRaises(r.ReleaseError, r.verify_tag, EXAMPLE.tag)
 
     def test_changelog_increasing_without_history_leakage(self):
         new = "## 1.0.1 (2) · 2026-12-31\n\n- New only\n"
@@ -247,22 +290,41 @@ class MetadataTests(unittest.TestCase):
                 other.chmod(0o700)
                 self.assertRaises(r.ReleaseError, r.signer_path, root)
 
-    def test_workflow_attempt_only_alternates_between_two_hosted_macos_runners(self):
+    def test_only_checks_alternate_hosts_and_signing_stays_on_apple_silicon(self):
         ci = (r.ROOT / ".github/workflows/ci.yml").read_text()
         jobs = re.split(r"^  ([\w-]+):\n", ci.partition("\njobs:\n")[2], flags=re.M)
         self.assertEqual(jobs[1::2], ["check", "release", "rehearse"])
         check, release, rehearse = jobs[2::2]
-        match = re.search(r"^    runs-on: &macos >-\n((?:      .+\n)+)", check, re.M)
+        match = re.search(r"^    runs-on: >-\n((?:      .+\n)+)", check, re.M)
         self.assertIsNotNone(match)
         odd = " || ".join(f"endsWith(github.run_attempt, '{digit}')" for digit in "13579")
         self.assertEqual(" ".join(match[1].split()), "${{ (" + odd + ") && 'macos-26-intel' || 'macos-26' }}")
         self.assertEqual(ci.count("runs-on:"), 3)
-        self.assertEqual(ci.count("&macos"), 1)
+        self.assertEqual(check.count("github.run_attempt"), 5)
         for name, body in (("release", release), ("rehearse", rehearse)):
             with self.subTest(job=name):
-                self.assertEqual(re.findall(r"^    runs-on: (.*)$", body, re.M), ["*macos"])
-        # A retry may switch hosts, never bypass checks or change signing rules.
-        self.assertEqual(ci.count("github.run_attempt"), 5)
+                self.assertEqual(re.findall(r"^    runs-on: (.*)$", body, re.M), ["macos-26"])
+                self.assertNotIn("github.run_attempt", body)
+
+    def test_public_verification_dispatch_is_read_only_and_excludes_signing(self):
+        ci = (r.ROOT / ".github/workflows/ci.yml").read_text()
+        check, signing = ci.split("\n  release:\n")
+        release, rehearsal = signing.split("\n  rehearse:\n")
+        self.assertIn("permissions:\n  contents: read", check)
+        self.assertIn("verify_tag:", check)
+        self.assertIn("default: ''", check)
+        self.assertIn("fetch-depth: ${{ inputs.verify_tag != '' && '0' || '1' }}", check)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.verify_tag != ''", check)
+        self.assertIn("TWIN_VERIFY_TAG: ${{ inputs.verify_tag }}", check)
+        self.assertIn('test "$GITHUB_REF" = refs/heads/main', check)
+        self.assertIn('test "$GITHUB_REPOSITORY" = cyruss648/twinsync', check)
+        self.assertIn("${{ inputs.verify_tag != '' && '-verify' || '' }}", check)
+        self.assertIn('python3 -I -B Scripts/release.py verify --tag "$TWIN_VERIFY_TAG"', check)
+        for forbidden in ("contents: write", "secrets.", "github.token", "release.py publish",
+                          "Scripts/sign.py", "git push", "release.py verify --tag ${{"):
+            self.assertNotIn(forbidden, check)
+        self.assertIn("github.event_name == 'push'", release)
+        self.assertIn("inputs.verify_tag == ''", rehearsal)
 
     def test_workflow_scopes_secrets_and_launch_check(self):
         ci = (r.ROOT / ".github/workflows/ci.yml").read_text()
@@ -802,6 +864,56 @@ class PublicationTests(unittest.TestCase):
         self.assertTrue(set(EXAMPLE.url(n) for n in EXAMPLE.names) <= set(requests))
         with patch.object(r, "fetch", return_value=b"wrong"):
             self.assertRaises(r.RequestError, r.verify_public, EXAMPLE, REV, self.files)
+        self.assertFalse(self.server.writes)
+
+    def test_post_publish_waits_for_latest_before_downloading_assets(self):
+        calls = []
+
+        def public(url, *, limit):
+            calls.append(url)
+            if len(calls) <= 6:
+                return b"stale feed"
+            return self.files[url.split("/")[-1]]
+
+        with patch.object(r, "fetch", side_effect=public), patch.object(r.time, "sleep") as sleep:
+            r.verify_public(EXAMPLE, REV, self.files)
+        self.assertEqual(calls[:7], [r.FEED] * 7)
+        self.assertCountEqual(calls[7:], [EXAMPLE.url(name) for name in self.files])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5, 10, 20, 40, 60])
+        self.assertFalse(self.server.writes)
+
+    def test_post_publish_requires_a_complete_matching_pass(self):
+        calls = []
+
+        def inconsistent(url, *, limit):
+            calls.append(url)
+            if url == EXAMPLE.url(EXAMPLE.archive) or calls.count(r.FEED) > 1:
+                return b"private-response"
+            return self.files[url.split("/")[-1]]
+
+        with patch.object(r, "fetch", side_effect=inconsistent), patch.object(r.time, "sleep") as sleep, \
+                contextlib.redirect_stderr(io.StringIO()) as log:
+            with self.assertRaisesRegex(r.RequestError, "latest/appcast.xml"):
+                r.verify_public(EXAMPLE, REV, self.files)
+        self.assertEqual(calls.count(r.FEED), 10)
+        self.assertEqual(calls.count(EXAMPLE.url(EXAMPLE.archive)), 1)
+        self.assertEqual(sum(c.args[0] for c in sleep.call_args_list), 377)
+        self.assertIn(EXAMPLE.archive, log.getvalue())
+        self.assertNotIn("private-response", log.getvalue())
+        self.assertFalse(self.server.writes)
+
+    def test_post_publish_redacts_errors_and_only_extends_its_own_deadline(self):
+        for expected, previous, budget in ((self.files, None, 377), (None, None, 77), (None, {}, 77)):
+            with self.subTest(budget=budget, previous=previous), \
+                    patch.object(r, "fetch", side_effect=r.RequestError("private-response")), \
+                    patch.object(r.time, "sleep") as sleep, contextlib.redirect_stderr(io.StringIO()) as log:
+                with self.assertRaises(r.RequestError) as caught:
+                    r.verify_public(EXAMPLE, REV, expected, previous=previous)
+                self.assertEqual(sum(c.args[0] for c in sleep.call_args_list), budget)
+                self.assertNotIn("private-response", log.getvalue())
+                if expected is not None:
+                    self.assertIn("latest/appcast.xml", str(caught.exception))
+                    self.assertNotIn("private-response", str(caught.exception))
         self.assertFalse(self.server.writes)
 
     def test_token_cannot_follow_a_redirect(self):

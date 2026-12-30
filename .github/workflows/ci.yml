@@ -2,6 +2,12 @@ name: TwinSync
 
 on:
   workflow_dispatch:
+    inputs:
+      verify_tag:
+        description: 'Public latest tag to recheck (e.g. v1.1.0). Leave empty for a signing rehearsal.'
+        type: string
+        required: false
+        default: ''
   pull_request:
     branches: [main]
   push:
@@ -12,12 +18,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: twinsync-${{ github.event_name }}-${{ github.ref_type == 'tag' && 'release' || github.ref }}
+  group: twinsync-${{ github.event_name }}-${{ github.ref_type == 'tag' && 'release' || github.ref }}${{ inputs.verify_tag != '' && '-verify' || '' }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   check:
-    runs-on: &macos >-
+    runs-on: >-
       ${{ (endsWith(github.run_attempt, '1') ||
            endsWith(github.run_attempt, '3') ||
            endsWith(github.run_attempt, '5') ||
@@ -27,7 +33,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: ${{ inputs.verify_tag != '' && '0' || '1' }}
           persist-credentials: false
+      - name: Verify the public release and latest feed
+        if: github.event_name == 'workflow_dispatch' && inputs.verify_tag != ''
+        env:
+          TWIN_VERIFY_TAG: ${{ inputs.verify_tag }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_REPOSITORY" = cyruss648/twinsync
+          python3 -I -B Scripts/release.py verify --tag "$TWIN_VERIFY_TAG"
       - name: Test
         env:
           TWIN_BUILD_ROOT: ${{ runner.temp }}/twinsync-check
@@ -41,7 +57,8 @@ jobs:
     environment:
       name: signing
       deployment: false
-    runs-on: *macos
+    # Both signing jobs present a real SwiftUI window before and after archiving.
+    runs-on: macos-26
     timeout-minutes: 45
     permissions:
       contents: write
@@ -107,13 +124,14 @@ jobs:
 
   rehearse:
     if: >-
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && inputs.verify_tag == '' &&
+      github.ref == 'refs/heads/main' &&
       github.repository == 'cyruss648/twinsync'
     needs: check
     environment:
       name: signing
       deployment: false
-    runs-on: *macos
+    runs-on: macos-26
     timeout-minutes: 45
     permissions:
       contents: read
