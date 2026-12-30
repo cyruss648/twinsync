@@ -10,6 +10,7 @@ import tempfile
 STAGES = frozenset(b"TWINSYNC_LAUNCH_STAGE " + key for key in (
     b"entry", b"graphics-available", b"graphics-unavailable", b"graphics-unknown",
     b"will-finish", b"did-finish", b"appeared", b"validating", b"layout", b"ready",
+    b"present-scene", b"host-workspace", b"host-presented",
     b"invalid-model", b"invalid-window", b"missing-framework", b"missing-version"
 ))
 

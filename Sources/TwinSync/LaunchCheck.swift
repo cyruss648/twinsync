@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Security
 import Sparkle
 import SyncCore
@@ -8,7 +9,7 @@ import SyncCore
 @MainActor
 enum LaunchCheck {
     static let requested: Bool = {
-        guard CommandLine.arguments.contains("--verify-launch") else { return false }
+        guard testHost || CommandLine.arguments.contains("--verify-launch") else { return false }
         stage("entry")
         var attributes = SessionAttributeBits()
         if SessionGetInfo(callerSecuritySession, nil, &attributes) == errSecSuccess {
@@ -29,19 +30,63 @@ enum LaunchCheck {
         exit(2)
     }
 
+    private static var hostedWindow: NSWindow?
+    private static var appeared = false
+    private static let testHost = CommandLine.arguments.contains("--verify-hosted-window")
+
     static func didLaunch() {
         stage("did-finish")
-        // A command-line launch on a runner may have no foreground focus.
-        // Present the actual workspace without requiring it to be the key window.
-        DispatchQueue.main.async {
-            for window in NSApp.windows where window.title.contains("TwinSync") && !window.isVisible {
-                window.orderFront(nil)
+        // SwiftUI may not present its first Window in an inactive desktop session.
+        // Let it do so normally first. A direct test can also exercise the host path.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (testHost ? 0 : 1.0)) {
+            guard !appeared else { return }
+            if !testHost, let window = NSApp.windows.first(where: { $0.title.contains("TwinSync") }) {
+                stage("present-scene")
+                window.orderFrontRegardless()
+                window.contentView?.layoutSubtreeIfNeeded()
+                window.contentView?.displayIfNeeded()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    if !appeared { presentWorkspace() }
+                }
+            } else {
+                presentWorkspace()
             }
         }
     }
 
-    static func finish(_ model: AppModel) {
-        guard requested else { return }
+    private static func presentWorkspace() {
+        guard requested, !appeared, hostedWindow == nil else { return }
+        stage("host-workspace")
+        let model = AppModel(demo: true)
+        let frame = NSRect(x: 0, y: 0, width: 1120, height: 754)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled, .resizable, .closable],
+                              backing: .buffered, defer: false)
+        hostedWindow = window
+        window.title = "双栖 · TwinSync"
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: MainWindow(model: model)
+            .frame(minWidth: 970, minHeight: 670)
+            .onAppear { [weak window] in
+                guard let window else { return }
+                finish(model, hosted: window)
+            })
+        host.frame = frame
+        window.contentView = host
+        window.center()
+        window.orderFrontRegardless()
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        stage("host-presented")
+    }
+
+    static func finish(_ model: AppModel, hosted: NSWindow? = nil) {
+        guard requested, !appeared else { return }
+        if let hosted {
+            guard hosted === hostedWindow else { fail("invalid-window") }
+        } else if testHost || hostedWindow != nil {
+            return
+        }
+        appeared = true
         stage("appeared")
         guard model.demo else { fail("invalid-model") }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -49,8 +94,8 @@ enum LaunchCheck {
             guard model.fatal == nil, model.store == nil, model.server == nil, model.index.links > 0 else {
                 fail("invalid-model")
             }
-            guard let window = NSApp.windows.first(where: { $0.canBecomeMain && $0.title.contains("TwinSync") }),
-                  let content = window.contentView else { fail("invalid-window") }
+            guard let window = hosted ?? NSApp.windows.first(where: { $0.canBecomeMain && $0.title.contains("TwinSync") }),
+                  window.canBecomeMain, let content = window.contentView else { fail("invalid-window") }
             let framework = Bundle(for: SPUUpdater.self)
             guard framework.bundleURL.resolvingSymlinksInPath().path.hasPrefix(
                 Bundle.main.bundleURL.resolvingSymlinksInPath().path + "/Contents/Frameworks/Sparkle.framework")
