@@ -2,15 +2,21 @@ import SwiftUI
 import SyncCore
 import AppKit
 
+private struct CopyReceipt: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
 struct ConnectPage: View {
     @ObservedObject var model: AppModel
-    @State private var copied: Side?
+    @State private var copied: CopyReceipt?
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 17) {
                 Hint(text: "可选功能。可直接核对资料库与一个浏览器的书签，在你确认后写入。密码只按请求填入当前 HTTPS 页面，内置密码库仍使用 CSV。", icon: "puzzlepiece.extension", color: .iris)
                 ForEach(Side.allCases) { side in
-                    ConnectionCard(model: model, side: side)
+                    ConnectionCard(model: model, side: side, copied: $copied)
                 }
                 HStack(alignment: .top, spacing: 12) {
                     Glyph(name: "shield.lefthalf.filled", tint: .ocean)
@@ -22,14 +28,102 @@ struct ConnectPage: View {
             }.padding(.horizontal, 28).padding(.bottom, 25)
         }.disabled(model.busy)
             .onAppear { model.updateRegistration(); model.startServerIfNeeded() }
+            .task(id: copied?.id) {
+                guard let id = copied?.id else { return }
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                if copied?.id == id { copied = nil }
+            }
     }
 }
 
-struct ConnectionCard: View {
+private struct ConnectionCard: View {
     @ObservedObject var model: AppModel
     var side: Side
-    @State private var copied = false
+    @Binding var copied: CopyReceipt?
+    @State private var location: Location?
     @State private var instructionsVisible = false
+    private struct Location {
+        let url: URL
+        let message: String
+        let warning: Bool
+    }
+
+    private enum FileAction { case reveal, copy }
+    private var targetName: String { side == .chrome ? "chrome 文件夹" : "manifest.json 文件" }
+    private var internalPage: String { side == .chrome ? "chrome://extensions/" : "about:debugging#/runtime/this-firefox" }
+
+    private func copyText(_ text: String) -> Bool {
+        let board = NSPasteboard.general
+        board.clearContents()
+        let ok = board.setString(text, forType: .string)
+        copied = ok ? CopyReceipt(text: text) : nil
+        return ok
+    }
+
+    private func locate(_ action: FileAction) {
+        guard !model.demo, model.canPresent else { return }
+        instructionsVisible = true
+        copied = nil
+        location = nil
+        do {
+            let url = try ExtensionFiles.prepare(side, resources: Bundle.main.resourceURL)
+            switch action {
+            case .copy:
+                let ok = copyText(url.path)
+                location = Location(url: url, message: ok ? "加载路径" : "未能复制，请选中下方路径手动复制", warning: !ok)
+            case .reveal:
+                let parent = url.deletingLastPathComponent()
+                let workspace = NSWorkspace.shared
+                // Ask Finder for a window at the parent. Never open the JSON in an editor.
+                if workspace.selectFile(url.path, inFileViewerRootedAtPath: parent.path) {
+                    location = Location(url: url, message: "已请求访达选中 \(targetName)", warning: false)
+                } else if workspace.open(parent) {
+                    location = Location(url: url, message: "已请求打开所在目录，请选择 \(targetName)", warning: false)
+                } else {
+                    location = Location(url: url, message: "无法打开访达，请使用「复制加载路径」", warning: true)
+                }
+            }
+        } catch {
+            model.error = error.localizedDescription
+        }
+    }
+
+    private var installation: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(side == .chrome ?
+                 "1. 登记连接后，在 Chrome 打开下方地址，开启“开发者模式”。\n2. 点“加载已解压的扩展程序”，选择整个 chrome 文件夹。" :
+                 "1. 登记连接后，在 Zen 打开下方地址，点“临时载入附加组件”。\n2. 选择 zen 文件夹中的 manifest.json。重启 Zen 后需重新载入。")
+                .note()
+            HStack(spacing: 8) {
+                Text(internalPage).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                IconButton(title: "复制浏览器页面地址", symbol: copied?.text == internalPage ? "checkmark" : "doc.on.doc", color: .iris) {
+                    guard copyText(internalPage) else {
+                        model.error = "未能复制页面地址，请选中地址手动复制。"
+                        return
+                    }
+                }
+                Spacer(minLength: 4)
+                Button("复制加载路径") { locate(.copy) }
+                    .buttonStyle(.smallAction).help("复制 \(targetName) 的完整路径，在浏览器文件选择窗口按 ⇧⌘G 粘贴。")
+                Button(side == .chrome ? "定位扩展文件夹" : "定位 manifest.json") { locate(.reveal) }
+                    .buttonStyle(.smallAction).help("在访达中显示 \(targetName)，不更改剪贴板。")
+            }
+            if let location {
+                let didCopy = copied?.text == location.url.path
+                DividerLine()
+                Label(didCopy ? "已复制 \(targetName)的路径" : location.message,
+                      systemImage: didCopy ? "checkmark.circle" : location.warning ? "exclamationmark.circle" : "folder")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(location.warning ? Color.ember : Color.ocean)
+                Text(verbatim: location.url.path).font(.system(size: 12, design: .monospaced))
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(didCopy ?
+                     "在浏览器的文件选择窗口按 ⇧⌘G，粘贴并回车。加载后请保留此目录。" :
+                     "复制上方路径后，在浏览器的文件选择窗口按 ⇧⌘G，粘贴并回车。加载后请保留此目录。").note()
+            }
+        }.padding(12).background(Color.soft, in: RoundedRectangle(cornerRadius: 10))
+    }
+
     var body: some View {
         let ready = model.installed.contains(side)
         let peers = model.sessions.filter { $0.side == side }
@@ -58,7 +152,8 @@ struct ConnectionCard: View {
                     Button("登记本机连接") { model.toggleRegistration(side) }.buttonStyle(.secondaryAction)
                 } else {
                     Menu {
-                        Button("打开扩展所在位置") { model.revealExtension(side) }
+                        Button("打开扩展所在位置") { locate(.reveal) }
+                        Button("复制加载路径") { locate(.copy) }
                         if model.state.links[side] != nil {
                             Button("解除配对", role: .destructive) {
                                 model.confirmation = Confirmation(title: "解除 \(side.title) 配对？", message: "浏览器和资料库的原件会保留。下次连接从只补缺的首次合并开始。", action: "解除配对") {
@@ -84,26 +179,7 @@ struct ConnectionCard: View {
             if linked != nil {
                 Button(instructionsVisible ? "收起安装步骤" : "查看安装步骤") { instructionsVisible.toggle() }.buttonStyle(.lightAction)
             }
-            if linked == nil || instructionsVisible {
-                let internalPage = side == .chrome ? "chrome://extensions/" : "about:debugging#/runtime/this-firefox"
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(side == .chrome ?
-                        "1. 登记连接后，在 Chrome 地址栏打开下方页面，开启“开发者模式”。\n2. 点“加载已解压的扩展程序”，选择访达中高亮的 chrome 文件夹。" :
-                        "1. 登记连接后，在 Zen 地址栏打开下方页面，点“临时载入附加组件”。\n2. 选择 zen 文件夹中的 manifest.json。此开发版在 Zen 重启后需要重新加载。")
-                        .note()
-                    HStack {
-                        Text(internalPage).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
-                        IconButton(title: "复制地址", symbol: copied ? "checkmark" : "doc.on.doc", color: .iris) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(internalPage, forType: .string)
-                            copied = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
-                        }
-                        Spacer()
-                        Button(side == .chrome ? "定位扩展文件夹" : "定位 manifest.json") { model.revealExtension(side) }.buttonStyle(.smallAction)
-                    }
-                }.padding(12).background(Color.soft, in: RoundedRectangle(cornerRadius: 10))
-            }
+            if linked == nil || instructionsVisible { installation }
         }.card()
     }
 }

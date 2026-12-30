@@ -52,11 +52,16 @@
 
 ### 连接 Chrome 和 Zen
 
-在「浏览器连接」中为目标浏览器选择「登记本机连接」，打开随应用附带的扩展目录。两个浏览器分别完成一次设置。
+首次连接时，在「浏览器连接」中为 Chrome 和 Zen 分别点「登记本机连接」。卡片中网址旁的复制图标用于复制浏览器内页地址。
 
-- **Chrome 134+**　打开 `chrome://extensions/`，启用开发者模式，点「加载已解压的扩展程序」，选择访达中高亮的 `chrome` 文件夹。
-- **Zen（Gecko 153+）**　打开 `about:debugging#/runtime/this-firefox`，点「临时载入附加组件」，选择 `zen/manifest.json`。这是[临时扩展](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/)，重启 Zen 后需要重新载入。
-- **回到双栖**　将扩展弹窗的配置编号与双栖中的编号对照，选择书签栏或其他书签，再点「核对书签」。第一次建议只选一个范围。浏览器自带的云同步可能把改动传到其他设备。
+- **Chrome 134+**　在双栖点「定位扩展文件夹」。在 Chrome 打开 `chrome://extensions/`，启用开发者模式，点「加载已解压的扩展程序」，选择整个 `chrome` 文件夹。
+- **Zen（Gecko 153+）**　在双栖点「定位 manifest.json」。在 Zen 打开 `about:debugging#/runtime/this-firefox`，点「临时载入附加组件」，选择 `zen/manifest.json`。这是[临时扩展](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/)，重启 Zen 后需要重新载入。
+
+**点了定位，没看到访达窗口？** 在对应卡片点「复制加载路径」，也可选中卡片上显示的完整路径自行复制。已配对时可先点「查看安装步骤」。回到浏览器的文件选择窗口，按 `⇧⌘G`，粘贴路径并按回车，核对后确认选择。
+
+双栖只在你点定位或「复制加载路径」时准备对应浏览器的扩展。已连接的扩展请保留原目录，无需卸载或解除配对。遇到目录冲突时，请先[核对路径和版本](Docs/设计与恢复.md#扩展目录与旧版本)。
+
+回到双栖，对照扩展弹窗和卡片中的配置编号，点「选择并配对」。选好目录，勾选确认并点「保存配对」，再点「核对书签」。第一次建议只选一个范围。浏览器自带的云同步可能把改动传到其他设备。
 
 两个浏览器各有独立的上次核对记录。比如先在 Chrome 新增，依次核对 Chrome 和 Zen 即可带到 Zen。若第二次核对又把 Zen 独有的项目并入资料库，再核对一次 Chrome。遇到两边不同的修改，先看清保留哪一版。
 

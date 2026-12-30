@@ -62,16 +62,6 @@ extension AppModel {
                 }
             }
     }
-    func revealExtension(_ side: Side) {
-        guard let resources = Bundle.main.resourceURL else { return }
-        let directory = resources.appendingPathComponent("Extensions/\(side.rawValue)")
-        let file = directory.appendingPathComponent("manifest.json")
-        guard FileManager.default.fileExists(atPath: file.path) else {
-            error = "应用包中找不到扩展，请使用构建脚本打包的完整应用。"
-            return
-        }
-        NSWorkspace.shared.activateFileViewerSelecting([side == .chrome ? directory : file])
-    }
     func pairedSession(_ side: Side) -> BrowserSession? {
         guard installed.contains(side), let link = state.links[side] else { return nil }
         let matching = sessions.filter {

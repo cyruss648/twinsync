@@ -33,7 +33,16 @@ Select **体验示例** on the empty bookmark screen to try an in-memory library
 
 ### Optional extensions
 
-Choose **登记本机连接** for each browser. Use the Finder button in TwinSync to locate its bundled extension. For Chrome 134+, use the developer mode “Load unpacked” control at `chrome://extensions/` and select the `chrome` folder. For Zen with Gecko 153+, load `zen/manifest.json` as a [temporary add-on](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/) at `about:debugging#/runtime/this-firefox`. Repeat this step after restarting Zen. Match the profile codes in the pop-up and the app before pairing, then choose the toolbar, other bookmarks or both.
+Choose **登记本机连接** for each browser under **浏览器连接**. The copy icon next to the browser page address copies the URL for the address bar.
+
+- **Chrome 134+** Click **定位扩展文件夹** in TwinSync. At `chrome://extensions/`, enable developer mode, click “Load unpacked” and select the entire `chrome` folder.
+- **Zen (Gecko 153+)** Click **定位 manifest.json** in TwinSync. At `about:debugging#/runtime/this-firefox`, select `zen/manifest.json` as a [temporary add-on](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/). Load it again after restarting Zen.
+
+**Finder didn’t appear?** Click **复制加载路径** on the browser’s card or copy the full path shown there. If the browser is already paired, click **查看安装步骤** to show these options. In the browser’s file picker, press `⇧⌘G`, paste the path, press Return and confirm the selection.
+
+TwinSync prepares the bundled files under `~/Library/Application Support/TwinSync Extensions/<version>/` only when you locate an extension or copy its load path. Keep folders in use and leave existing extensions installed and paired. If TwinSync reports a conflict, it preserves the files and stops. [Check the folder and version](Docs/设计与恢复.md#扩展目录与旧版本) before moving anything.
+
+Match the profile codes in the extension pop-up and TwinSync. Choose **选择并配对**, select the toolbar, other bookmarks or both, then confirm and click **保存配对**.
 
 If the extension stays on **连接中**, open the browser’s bookmark manager in the intended profile. Complete any browser or system unlock prompt, keep TwinSync open and select **重新连接** in the extension. If the storage warning persists, reload the extension while preserving its data and compare the profile codes again. A timeout never counts as an empty bookmark folder.
 
