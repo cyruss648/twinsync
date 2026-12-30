@@ -56,8 +56,8 @@
 
 **从旧版迁移时**，如果浏览器仍从按版本号命名的目录或应用包中加载扩展，点「切换到固定目录」查看步骤，在浏览器中手动加载一次。双栖会保留旧目录。固定目录位于 `~/Library/Application Support/TwinSync Extensions/current/`，后续更新沿用同一路径。
 
-- **Chrome 134+**　在双栖点「定位扩展文件夹」。在 Chrome 打开 `chrome://extensions/`，启用开发者模式，点「加载已解压的扩展程序」，选择整个 `current/chrome` 文件夹。使用期间请保持开发者模式开启，[关闭后 Chrome 会停用这类扩展](https://groups.google.com/a/chromium.org/g/chromium-extensions/c/cTdMVtxxooY)。
-- **Zen（Gecko 153+）**　在双栖点「定位 manifest.json」。在 Zen 打开 `about:debugging#/runtime/this-firefox`，点「临时载入附加组件」，选择 `current/zen/manifest.json`。这是[临时扩展](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/)，重启 Zen 后需要重新载入。
+- **Chrome 134+**　在双栖点「定位扩展文件夹」。在 Chrome 打开 `chrome://extensions/`，启用开发者模式，点「加载未打包的扩展程序」（部分版本显示「加载已解压的扩展程序」），选择整个 `current/chrome` 文件夹。由旧版切换时，直接选新路径即可，无需先移除扩展。使用期间请保持开发者模式开启，[关闭后 Chrome 会停用这类扩展](https://groups.google.com/a/chromium.org/g/chromium-extensions/c/cTdMVtxxooY)。
+- **Zen（Gecko 153+）**　在双栖点「定位 manifest.json」。在 Zen 打开 `about:debugging#/runtime/this-firefox`，点「临时加载附加组件」，选择 `current/zen/manifest.json`。这是[临时扩展](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/)，重启 Zen 后需要重新载入。
 
 **点了定位，没看到访达窗口？** 在对应卡片点「复制加载路径」，也可选中卡片上显示的完整路径自行复制。已配对时可先点「查看安装步骤」。回到浏览器的文件选择窗口，按 `⇧⌘G`，粘贴路径并按回车，核对后确认选择。
 

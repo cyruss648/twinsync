@@ -37,7 +37,7 @@ Choose **登记本机连接** for each browser under **浏览器连接**. The co
 
 **Moving from an earlier version?** If the browser loads the extension from a numbered folder or from inside the app, select **切换到固定目录** for instructions and load the extension once from the fixed location below. TwinSync keeps the old folders. Future updates use the same location under `~/Library/Application Support/TwinSync Extensions/current/`.
 
-- **Chrome 134+** Click **定位扩展文件夹** in TwinSync. At `chrome://extensions/`, enable developer mode, click “Load unpacked” and select the entire `current/chrome` folder. Keep developer mode on. [Chrome disables unpacked extensions when you turn it off](https://groups.google.com/a/chromium.org/g/chromium-extensions/c/cTdMVtxxooY).
+- **Chrome 134+** Click **定位扩展文件夹** in TwinSync. At `chrome://extensions/`, enable developer mode, click “Load unpacked” and select the entire `current/chrome` folder. When switching from an older release, select the new folder without removing the old extension first. Keep developer mode on. [Chrome disables unpacked extensions when you turn it off](https://groups.google.com/a/chromium.org/g/chromium-extensions/c/cTdMVtxxooY).
 - **Zen (Gecko 153+)** Click **定位 manifest.json** in TwinSync. At `about:debugging#/runtime/this-firefox`, select `current/zen/manifest.json` as a [temporary add-on](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/). Load it again after restarting Zen.
 
 **Finder didn’t appear?** Click **复制加载路径** on the browser’s card or copy the full path shown there. If the browser is already paired, click **查看安装步骤** to show these options. In the browser’s file picker, press `⇧⌘G`, paste the path, press Return and confirm the selection.

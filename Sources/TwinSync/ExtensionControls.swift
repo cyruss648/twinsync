@@ -110,7 +110,7 @@ struct ExtensionControls: View {
                 message(reason + advice, color: .ember)
             } else if let session, !session.build.managed {
                 message(session.build.version == nil ?
-                        "旧扩展未报告版本。请从固定目录加载一次。已使用该目录时，在浏览器中点「重新加载」。" :
+                        "旧扩展未报告版本。请从固定目录加载一次。已使用该目录时，在浏览器中点「\(side == .chrome ? "重新加载" : "重载")」。" :
                         "未检测到固定目录标记。请先在扩展中重新连接，仍无标记时从固定目录加载。", color: .ember)
             } else if inventory.current == nil {
                 message(registered ? "准备扩展后，在浏览器中从固定目录加载一次。" : "登记本机连接后，双栖可自动准备并更新此扩展。")

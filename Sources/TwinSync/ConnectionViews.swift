@@ -93,10 +93,10 @@ private struct ConnectionCard: View {
     private var installation: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(side == .chrome ?
-                 "1. 登记连接后，在 Chrome 打开下方地址，开启并保持“开发者模式”。\n2. 点“加载已解压的扩展程序”，选择整个 chrome 文件夹。" :
-                 "1. 登记连接后，在 Zen 打开下方地址，点“临时载入附加组件”。\n2. 选择 zen 文件夹中的 manifest.json。重启 Zen 后需重新载入。")
+                 "1. 登记连接后，在 Chrome 打开下方地址，开启并保持“开发者模式”。\n2. 点“加载未打包的扩展程序”，选择整个 current/chrome 文件夹。从旧版切换时，无需先移除扩展。" :
+                 "1. 登记连接后，在 Zen 打开下方地址，点“临时加载附加组件”。\n2. 选择 current/zen 中的 manifest.json。重启 Zen 后需重新加载。")
                 .note()
-            Text("请直接选择 current 中的原件并保留该目录。加载副本无法随应用更新。若从旧路径切换后配置编号变化，需重新配对。").note()
+            Text("请直接加载原件并保留固定目录。加载副本无法随应用更新。若从旧路径切换后配置编号变化，需重新配对。").note()
             HStack(spacing: 8) {
                 Text(internalPage).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
                 IconButton(title: "复制浏览器页面地址", symbol: copied?.text == internalPage ? "checkmark" : "doc.on.doc", color: .iris) {
