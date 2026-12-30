@@ -78,6 +78,13 @@ class SigningTests(unittest.TestCase):
                 self.assertEqual(str(error.exception), f"Sign identity probe failed with status 1 ({category})")
                 self.assertEqual(log.getvalue(), "")
 
+    def test_only_tools_producing_distributable_files_use_the_public_creation_mask(self):
+        for tool, mask in ((sign.CODESIGN, 0o022), ("/usr/bin/install_name_tool", 0o022),
+                           (sign.SECURITY, 0o077), ("/usr/bin/openssl", 0o077)):
+            with self.subTest(tool=tool):
+                sign.run([tool, "mock"])
+                self.assertEqual(self.tool.call_args.kwargs["umask"], mask)
+
     def test_local_build_never_edits_search_list(self):
         for value in (None, "false"):
             self.env.pop("GITHUB_ACTIONS", None)

@@ -241,6 +241,11 @@ class ArchiveTests(unittest.TestCase):
         (contents / "Info.plist").write_bytes(plistlib.dumps(INFO))
         for name in ("TwinSync", "TwinBridge"):
             (contents / "MacOS" / name).write_bytes(b"synthetic")
+            (contents / "MacOS" / name).chmod(0o755)
+        manifest = contents / "_CodeSignature/CodeResources"
+        manifest.parent.mkdir()
+        manifest.write_bytes(b"synthetic")
+        manifest.chmod(0o644)
         framework = contents / "Frameworks/Sparkle.framework"
         (framework / "Versions/B/Resources").mkdir(parents=True)
         (framework / "Versions/B/Resources/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": r.SPARKLE}))
@@ -277,6 +282,16 @@ class ArchiveTests(unittest.TestCase):
             self.assertRaises(r.ReleaseError, r.prepare, self.app, out, EXAMPLE)
             (out / EXAMPLE.archive).write_bytes(b"changed")
             self.assertRaises(r.ReleaseError, r.verify_files, out, EXAMPLE, REV)
+
+    def test_reject_owner_only_app_files(self):
+        for name, mode in (("MacOS/TwinSync", 0o700), ("MacOS/TwinBridge", 0o700),
+                           ("_CodeSignature/CodeResources", 0o600)):
+            file = self.app / "Contents" / name
+            prior = stat.S_IMODE(file.stat().st_mode)
+            file.chmod(mode)
+            with self.assertRaisesRegex(r.ReleaseError, "权限"):
+                r.check_app(self.app, EXAMPLE, REV)
+            file.chmod(prior)
 
     def test_fail_on_bad_arch_or_wrong_certificate(self):
         with patch.object(r, "run", return_value=b"arm64"):

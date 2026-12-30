@@ -14,3 +14,4 @@ swift build --scratch-path "$WORK" --disable-automatic-resolution -c release -Xs
 node --test Extensions/tests/*.test.mjs
 python3 Scripts/release-test.py
 python3 -I -B Scripts/sign-test.py
+python3 -I -B Scripts/smoke-test.py

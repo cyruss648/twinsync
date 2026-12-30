@@ -59,7 +59,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
     private var terminateAfterWork: AnyCancellable?
     func applicationWillFinishLaunching(_ notification: Notification) {
-        if LaunchCheck.requested { NSApp.setActivationPolicy(.accessory) }
+        if LaunchCheck.requested { LaunchCheck.stage("will-finish") }
+    }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if LaunchCheck.requested { LaunchCheck.didLaunch() }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

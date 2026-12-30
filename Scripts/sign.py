@@ -44,7 +44,10 @@ def run(args, *, data=None, operation=None):
     env = {k: os.environ[k] for k in ("HOME", "TMPDIR", "USER", "LOGNAME", "LANG", "DEVELOPER_DIR")
            if k in os.environ}
     env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
-    task = subprocess.run(args, input=data, capture_output=True, env=env, check=False)
+    # Tool-generated app files must remain readable by users of /Applications.
+    # The parent process, imported material and keychain helpers stay private.
+    mask = 0o022 if args[0] in (CODESIGN, "/usr/bin/install_name_tool") else 0o077
+    task = subprocess.run(args, input=data, capture_output=True, env=env, check=False, umask=mask)
     if task.returncode:
         # Never include private command arguments, password input or a tool's raw output.
         raise RuntimeError(f"{operation or Path(args[0]).name} failed with status {task.returncode}"

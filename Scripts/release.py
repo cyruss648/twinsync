@@ -226,6 +226,12 @@ def check_app(app, release, commit, *, previous=False):
         require(plistlib.loads(read(framework / "Resources/Info.plist"))["CFBundleShortVersionString"] == SPARKLE,
                 "应用中的 Sparkle 版本不符。")
     bridge = contents / "MacOS/TwinBridge"
+    if not previous:
+        for target, permissions in ((contents / "MacOS/TwinSync", 0o755), (bridge, 0o755),
+                                    (contents / "_CodeSignature/CodeResources", 0o644)):
+            require(target.is_file() and not target.is_symlink()
+                    and stat.S_IMODE(target.stat().st_mode) == permissions,
+                    "发行包入口或签名文件权限不正确。")
     for executable in (contents / "MacOS/TwinSync", bridge):
         binary_data = read(executable, 180 * MIB)
         require(not any(marker in binary_data for marker in
