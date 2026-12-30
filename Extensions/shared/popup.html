@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>双栖 TwinSync</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.js"></script>
+</head>
+<body>
+  <header>
+    <img src="icon48.png" alt="" width="36" height="36">
+    <h1>双栖 <span>TwinSync</span></h1>
+    <span class="state" id="state" data-phase="linking">连接中</span>
+  </header>
+  <main>
+    <section class="site" aria-label="共享密码库">
+      <div class="eyebrow">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>
+        当前网站
+      </div>
+      <h2 id="site" dir="ltr">正在检查标签页…</h2>
+      <p id="hint">只在你确认后填入，不自动提交。</p>
+      <button id="fill" class="primary" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="15.5" cy="8.5" r="5.5"/><path d="m11.5 12.5-8 8h4v-3h3v-2h2l1.7-1.7M17 7h.01"/></svg>
+        选择账号并填入
+      </button>
+      <button id="manage" class="manage" disabled>
+        管理本站账号
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg>
+      </button>
+    </section>
+    <section class="row" aria-label="书签">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16l-6-4-6 4z"/></svg>
+      <strong>书签同步</strong>
+      <button id="refresh" class="minor" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 0 0-14-3L3 10m0-6v6h6m-5 4a8 8 0 0 0 14 3l3-3m0 6v-6h-6"/></svg>
+        刷新书签
+      </button>
+    </section>
+    <p id="message" role="status" aria-live="polite">正在连接本机双栖…</p>
+  </main>
+  <footer>
+    <span id="browser">当前浏览器</span><span id="instance"></span>
+    <button id="reconnect" disabled>重新连接</button>
+  </footer>
+</body>
+</html>

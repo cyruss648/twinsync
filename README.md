@@ -1,0 +1,110 @@
+<p align="center">
+  <img src="Extensions/shared/icon128.png" width="96" alt="双栖图标">
+</p>
+<h1 align="center">双栖 · TwinSync</h1>
+<p align="center">
+  在 Mac 上整理多个浏览器的书签和密码。核对差异，每次写回前备份目标。
+</p>
+<p align="center">
+  <a href="https://github.com/cyruss648/twinsync/releases/latest"><img alt="下载 TwinSync" src="https://img.shields.io/github/v/release/cyruss648/twinsync?label=macOS&color=534ddb"></a>
+  <a href="https://github.com/cyruss648/twinsync/actions/workflows/ci.yml"><img alt="构建与测试" src="https://github.com/cyruss648/twinsync/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE"><img alt="MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-117e77"></a>
+</p>
+<p align="center">
+  <a href="https://github.com/cyruss648/twinsync/releases/latest"><strong>下载 macOS 版</strong></a> ·
+  <a href="Docs/浏览器导入与导出.md">迁移指南</a> ·
+  <a href="Docs/设计与恢复.md">设计与恢复</a> ·
+  <a href="CHANGELOG.md">更新记录</a> ·
+  <a href="README.en.md">English</a>
+</p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Docs/Images/library-dark.png">
+  <img alt="双栖书签资料库，示例中的开发文件夹同时关联 Chrome 和 Zen" src="Docs/Images/library.png" width="100%">
+</picture>
+
+在 Chrome 收藏了一篇文章，在 Zen 把它移进「阅读清单」，后来又在 Mac 上删掉了旧副本。下一次整理时，你可能希望更新另一个浏览器，也可能只想保留各自的目录。双栖在本机保留一份资料库，让你按浏览器核对这些改动。
+
+**书签可通过扩展同步新增、移动、改名和删除。密码可以集中维护、按需填入或通过 CSV 迁移。** 浏览器内置密码库中的确认、覆盖和删除仍由你操作。双栖不会在后台持续改写浏览器。
+
+## 安装与试用
+
+需要 macOS 14 或更高版本，支持 Apple 芯片和 Intel Mac。应用界面为简体中文。文件导入与导出无需扩展，也无需注册双栖账号。
+
+1. 在 [GitHub Releases](https://github.com/cyruss648/twinsync/releases/latest) 下载 `TwinSync-版本号-macOS.zip` 和 `SHA256SUMS`，按[发布指南](Docs/发布.md)核对文件。解压后将 `TwinSync.app` 拖入「应用程序」。
+2. 打开双栖，在空白书签页点「体验示例」。可以改名、移动、删除和恢复示例书签，退出示例后这些改动即丢弃。也可使用[练习文件](Examples/)体验真实的导入预览。
+3. 准备迁移时，在浏览器导出书签 HTML 或密码 CSV。在双栖选择来源和文件，确认配置，预览重复项、冲突与暂缓项，再确认导入。每个浏览器分开处理。
+4. 整理后选中要送回的项目，点「导出」。先备份**即将接收内容的那套浏览器配置**，核对差异，再保存文件并在浏览器中导入。最后查看目标浏览器的导入报告和双栖的「回写清单」。
+
+> [!IMPORTANT]
+> 发行版采用项目自签名证书，尚无 Apple Developer ID 签名和公证。首次启动可能被 macOS 拦截。请先核验来源与签名，再阅读 [Apple 的打开应用说明](https://support.apple.com/zh-cn/102445)。不要关闭系统安全保护。
+
+## 选择合适的工作方式
+
+| 你想做什么 | 使用方式 | 如何处理删除 |
+| --- | --- | --- |
+| 合并 Chrome、Zen、Firefox、Safari、Edge 或 Brave 的资料 | 逐个导入 HTML 和 CSV，在双栖中整理，按目标格式导出 | 文件缺项不会触发删除。请按回写清单在浏览器核实旧项 |
+| 经常在 Chrome 和 Zen 间切换 | 分别连接两个浏览器，先核对来源，再核对目标 | 首次只补缺。建立对照后，可预览并确认单向或双向的书签删除 |
+| 让两个浏览器使用一份登录信息 | 从扩展选择「选择账号并填入」，在 Mac 上核对站点并授权 | 移除双栖里的账号后，浏览器原先保存的副本仍需单独处理 |
+| 找回一次写回前的内容 | 在「活动与备份」找到对应浏览器、配置和时间，先备份现状，再取出历史原件 | 浏览器通常会合并或跳过某些条目。需要手动移除多出的内容 |
+
+[六种浏览器的菜单路径和文件格式](Docs/浏览器导入与导出.md) · [直连配置、冲突处理及中断恢复](Docs/设计与恢复.md)
+
+### 连接 Chrome 和 Zen
+
+在「浏览器连接」中为目标浏览器选择「登记本机连接」，打开随应用附带的扩展目录。两个浏览器分别完成一次设置。
+
+- **Chrome 134+**　打开 `chrome://extensions/`，启用开发者模式，点「加载已解压的扩展程序」，选择访达中高亮的 `chrome` 文件夹。
+- **Zen（Gecko 153+）**　打开 `about:debugging#/runtime/this-firefox`，点「临时载入附加组件」，选择 `zen/manifest.json`。这是[临时扩展](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/)，重启 Zen 后需要重新载入。
+- **回到双栖**　将扩展弹窗的配置编号与双栖中的编号对照，选择书签栏或其他书签，再点「核对书签」。第一次建议只选一个范围。浏览器自带的云同步可能把改动传到其他设备。
+
+两个浏览器各有独立的上次核对记录。比如先在 Chrome 新增，依次核对 Chrome 和 Zen 即可带到 Zen。若第二次核对又把 Zen 独有的项目并入资料库，再核对一次 Chrome。遇到两边不同的修改，先看清保留哪一版。
+
+### 密码与备份
+
+<table>
+<tr>
+<td width="58%" valign="top"><img src="Docs/Images/vault.png" alt="仅显示合成站点和账号的密码库"><br><strong>密码库</strong><br>同一站点可以保留多个账号。按协议、主机、端口与用户名识别记录。密码保存在本机钥匙串。</td>
+<td width="42%" valign="top"><img src="Docs/Images/backup.png" alt="备份目标浏览器的书签 HTML 和密码 CSV"><br><strong>写回前备份</strong><br>每次生成写回文件、经扩展写入或取出历史原件前，先核验目标的两类数据。</td>
+</tr>
+</table>
+
+- **密码导出可以由程序发起。** 双栖尝试打开对应的密码管理页。如果已有辅助功能授权且能识别 Chrome 官方导出按钮，还会尝试触发一次「下载文件」。Zen 可在 `about:logins` 继续。浏览器拒绝打开内部页时按界面指引操作。验证身份、保存和最终导入由你完成。
+- **每次备份独立保存。** 提供目标配置最新的完整书签 HTML 和密码 CSV。确实为空时需再次确认。双栖加密保存原始字节并读回核对，失败就停止写回。直连还会校验 HTML 是否覆盖所选的实时书签范围。通用文件无法证明来源、时间或密码是否齐全。
+- **留意明文文件。** CSV 可被任何能打开它的人读取。使用本机非同步目录。确认导入结果且未导入的记录另有安全副本后，清理所有明文副本。不要上传到 Issue、聊天或网盘。通行密钥、验证码密钥和登录会话不参与迁移。
+- **了解本机存储范围。** 书签、网址和直连快照以普通文件保存。密码回写清单与浏览器备份使用独立密钥加密，依赖原 Mac 用户的钥匙串。单独复制备份文件无法在另一台 Mac 上恢复。详见[数据与权限](SECURITY.md)。
+
+## 软件更新
+
+在左侧选择「软件更新」或按 `⌘,`。默认每 30 分钟检查一次，可修改间隔或关闭。自动下载、退出时安装和空闲重启默认关闭。空闲重启要求屏幕已解锁、密码库已锁定、双栖在后台且连续 30 秒没有进行中的操作。也可手动检查或离线查看更新记录。
+
+<details>
+<summary>查看软件更新界面</summary>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Docs/Images/updates-dark.png">
+  <img alt="更新设置示例，已关闭自动检查，仍可手动检查" src="Docs/Images/updates.png" width="100%">
+</picture>
+</details>
+
+更新使用 [Sparkle](https://sparkle-project.org/) 和 GitHub Releases。更新清单与安装包均需通过签名校验。检查更新会连接 GitHub，双栖不向更新服务上传书签、账号、密码或备份。
+
+## 从源码构建
+
+需要 macOS、完整 Xcode（Swift 6 工具链）、Node.js 22+ 和 Python 3.9+。首次构建需联网获取 `Package.resolved` 固定的 Sparkle。扩展测试仅使用 Node.js 内置模块。
+
+~~~bash
+git clone https://github.com/cyruss648/twinsync.git
+cd twinsync
+bash Scripts/check.sh
+bash Scripts/build.sh
+python3 -I -B Scripts/smoke.py .work/release/TwinSync.app
+open .work/release/TwinSync.app
+~~~
+
+本地构建默认采用临时签名，构建脚本会保留已存在的应用。重新构建时请指定未使用的输出路径。日常使用请优先安装正式版，避免在同一资料库混用不同签名身份。发布维护者可参阅[标签发布与验签](Docs/发布.md)。
+
+## 参与开发
+
+[贡献指南](CONTRIBUTING.md) · [反馈问题](https://github.com/cyruss648/twinsync/issues) · [私下报告安全问题](SECURITY.md)
+
+双栖的原创代码采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可，可任选其一。随包分发的第三方组件保留[各自的许可](THIRD_PARTY_NOTICES.md)。

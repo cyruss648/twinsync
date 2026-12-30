@@ -1,0 +1,82 @@
+name: TwinSync
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: twinsync-${{ github.ref_type == 'tag' && 'release' || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test
+        env:
+          TWIN_BUILD_ROOT: ${{ runner.temp }}/twinsync-check
+        run: bash Scripts/check.sh
+
+  release:
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      !github.event.deleted && github.repository == 'cyruss648/twinsync'
+    needs: check
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check tag, build number and public release notes
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          python3 -I -B Scripts/release.py preflight --tag "$GITHUB_REF_NAME"
+      - name: Stage the universal app without signing secrets
+        env:
+          TWIN_STAGE_ONLY: '1'
+          TWIN_BUILD_ROOT: ${{ runner.temp }}/twinsync-build
+          CONFIGURATION: release
+          UNIVERSAL: '1'
+        run: |
+          set -euo pipefail
+          umask 022
+          bash Scripts/build.sh "$RUNNER_TEMP/TwinSync.app"
+      - name: Sign the staged app
+        env:
+          MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$MACOS_SIGNING_P12_BASE64"
+          test -n "$MACOS_SIGNING_PASSWORD"
+          python3 -I -B Scripts/sign.py "$RUNNER_TEMP/TwinSync.app"
+      - name: Verify that the signed app can launch
+        run: python3 -I -B Scripts/smoke.py "$RUNNER_TEMP/TwinSync.app"
+      - name: Sign and independently verify the ZIP and appcast
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          TWIN_BUILD_ROOT: ${{ runner.temp }}/twinsync-build
+        run: |
+          python3 -I -B Scripts/release.py prepare --tag "$GITHUB_REF_NAME" \
+            --app "$RUNNER_TEMP/TwinSync.app" --out "$RUNNER_TEMP/twinsync-release"
+      - name: Verify the draft, publish it and verify the public downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I -B Scripts/release.py publish --tag "$GITHUB_REF_NAME" \
+            --out "$RUNNER_TEMP/twinsync-release"

@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "双栖 TwinSync",
+  "version": "1.0.0",
+  "description": "通过本机双栖应用同步 Chrome 与 Zen 书签，按需打开当前网站的共享密码库。",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "twinsync@local.invalid",
+      "strict_min_version": "153.0",
+      "data_collection_permissions": { "required": ["bookmarksInfo", "authenticationInfo"] }
+    }
+  },
+  "permissions": ["bookmarks", "nativeMessaging", "activeTab", "scripting", "storage", "alarms"],
+  "incognito": "not_allowed",
+  "background": { "scripts": ["background.js"], "type": "module" },
+  "action": {
+    "default_title": "双栖 TwinSync",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icon16.png", "32": "icon32.png" }
+  },
+  "icons": { "16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png" }
+}

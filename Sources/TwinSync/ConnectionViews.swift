@@ -1,0 +1,479 @@
+import SwiftUI
+import SyncCore
+import AppKit
+
+struct ConnectPage: View {
+    @ObservedObject var model: AppModel
+    @State private var copied: Side?
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 17) {
+                Hint(text: "可选功能。可直接核对资料库与一个浏览器的书签，在你确认后写入。密码只按请求填入当前 HTTPS 页面，内置密码库仍使用 CSV。", icon: "puzzlepiece.extension", color: .iris)
+                ForEach(Side.allCases) { side in
+                    ConnectionCard(model: model, side: side)
+                }
+                HStack(alignment: .top, spacing: 12) {
+                    Glyph(name: "shield.lefthalf.filled", tint: .ocean)
+                    Text("扩展只连接本机。仅在你点击操作时访问当前标签页，不申请所有网站权限。写回书签前先备份。若开启浏览器自带的云同步，改动也可能出现在其他设备上。").note()
+                }.padding(.horizontal, 4)
+                if !model.installed.isEmpty && model.server == nil {
+                    Button("重新启动本机连接") { model.startServerIfNeeded() }.buttonStyle(.smallAction)
+                }
+            }.padding(.horizontal, 28).padding(.bottom, 25)
+        }.disabled(model.busy)
+            .onAppear { model.updateRegistration(); model.startServerIfNeeded() }
+    }
+}
+
+struct ConnectionCard: View {
+    @ObservedObject var model: AppModel
+    var side: Side
+    @State private var copied = false
+    @State private var instructionsVisible = false
+    var body: some View {
+        let ready = model.installed.contains(side)
+        let peers = model.sessions.filter { $0.side == side }
+        let linked = model.pairedSession(side)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 11) {
+                BrowserIcon(browser: side.browser, size: 43)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(side.title).font(.system(size: 16, weight: .semibold))
+                        Tag(text: linked != nil ? "已配对" : peers.isEmpty ? ready ? "等待扩展" : "未连接" : "待核对",
+                            color: linked != nil ? .ocean : ready ? .ember : .quiet)
+                        if model.dirty.contains(side) { Tag(text: "书签有变化", color: .iris) }
+                    }
+                    if let last = model.state.lastSync[side.rawValue] {
+                        Text("上次核验  \(last.shortLabel)").note()
+                    } else if let link = model.state.links[side] {
+                        Text("已记住配置 \(link.instance.prefix(8))").note()
+                    } else { Text(side.browser.app == nil ? "未找到此浏览器" : "未建立书签对照记录").note() }
+                }
+                Spacer()
+                if linked != nil {
+                    Button { model.panel = .compare(side, nil, nil) } label: { Label("核对书签", systemImage: "arrow.triangle.2.circlepath") }.buttonStyle(.primary)
+                }
+                if !ready {
+                    Button("登记本机连接") { model.toggleRegistration(side) }.buttonStyle(.secondaryAction)
+                } else {
+                    Menu {
+                        Button("打开扩展所在位置") { model.revealExtension(side) }
+                        if model.state.links[side] != nil {
+                            Button("解除配对", role: .destructive) {
+                                model.confirmation = Confirmation(title: "解除 \(side.title) 配对？", message: "浏览器和资料库的原件会保留。下次连接从只补缺的首次合并开始。", action: "解除配对") {
+                                    do { try model.unpair(side) } catch { model.error = error.localizedDescription }
+                                }
+                            }
+                        }
+                        Button("移除本机连接", role: .destructive) { model.toggleRegistration(side) }
+                    } label: { Image(systemName: "ellipsis.circle").font(.system(size: 16)) }.menuStyle(.borderlessButton).fixedSize()
+                }
+            }
+            if !peers.isEmpty {
+                DividerLine()
+                ForEach(peers) { session in
+                    HStack {
+                        Text("配置 \(session.instance.prefix(8))").font(.system(size: 12, weight: .medium, design: .monospaced))
+                        Text(session.paired ? "范围已确认" : "与扩展弹窗中的编号核对").note()
+                        Spacer()
+                        Button(session.paired ? "设置范围" : "选择并配对") { model.panel = .pair(session.id) }.buttonStyle(.smallAction)
+                    }
+                }
+            }
+            if linked != nil {
+                Button(instructionsVisible ? "收起安装步骤" : "查看安装步骤") { instructionsVisible.toggle() }.buttonStyle(.lightAction)
+            }
+            if linked == nil || instructionsVisible {
+                let internalPage = side == .chrome ? "chrome://extensions/" : "about:debugging#/runtime/this-firefox"
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(side == .chrome ?
+                        "1. 登记连接后，在 Chrome 地址栏打开下方页面，开启“开发者模式”。\n2. 点“加载已解压的扩展程序”，选择访达中高亮的 chrome 文件夹。" :
+                        "1. 登记连接后，在 Zen 地址栏打开下方页面，点“临时载入附加组件”。\n2. 选择 zen 文件夹中的 manifest.json。此开发版在 Zen 重启后需要重新加载。")
+                        .note()
+                    HStack {
+                        Text(internalPage).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                        IconButton(title: "复制地址", symbol: copied ? "checkmark" : "doc.on.doc", color: .iris) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(internalPage, forType: .string)
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+                        }
+                        Spacer()
+                        Button(side == .chrome ? "定位扩展文件夹" : "定位 manifest.json") { model.revealExtension(side) }.buttonStyle(.smallAction)
+                    }
+                }.padding(12).background(Color.soft, in: RoundedRectangle(cornerRadius: 10))
+            }
+        }.card()
+    }
+}
+
+struct PairSheet: View {
+    @ObservedObject var model: AppModel
+    let id: UUID
+    @State private var bar: RootRef?
+    @State private var other: RootRef?
+    @State private var approved: BrowserLink?
+    @State private var problem: String?
+    @Environment(\.dismiss) var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 17) {
+            if let session = model.sessions.first(where: { $0.id == id }) {
+                let link = BrowserLink(instance: session.instance, bar: bar, other: other)
+                let valid = link.rebound(instance: session.instance, roots: session.roots) == link
+                SheetHeader(icon: "link", title: "配对 \(session.side.title)", subtitle: "与扩展中显示的配置编号核对，再选择对应的资料库目录。")
+                Text(String(session.instance.prefix(8))).font(.system(size: 24, weight: .semibold, design: .monospaced)).foregroundStyle(Color.iris)
+                rootPicker("书签栏", kind: .bar, choices: session.roots, selection: $bar)
+                rootPicker("其他书签", kind: .other, choices: session.roots, selection: $other)
+                Hint(text: "仅处理所选目录中的普通 HTTP(S) 书签和文件夹。不包括分隔线、受管理项目和内部页面。更换配置或范围后，会重新合并并建立对照记录。")
+                Toggle("我确认配置编号和目录，允许该扩展请求书签核对及当前站点密码填入。",
+                       isOn: Binding(get: { approved == link }, set: { approved = $0 ? link : nil }))
+                    .toggleStyle(.checkbox).font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
+                    .disabled(!valid)
+                if let problem { Hint(text: problem, color: .rust) }
+                HStack {
+                    Spacer()
+                    Button("取消") { dismiss() }.buttonStyle(.secondaryAction).keyboardShortcut(.cancelAction)
+                    Button("保存配对") {
+                        guard !model.busy, valid, approved == link else { return }
+                        do { try model.bind(session, link: link); dismiss() }
+                        catch { problem = error.localizedDescription }
+                    }.buttonStyle(.primary).disabled(!valid || approved != link)
+                }.onChange(of: session.roots, initial: true) { _, roots in
+                    approved = nil
+                    if let current = model.state.links[session.side]?.rebound(instance: session.instance, roots: roots) {
+                        bar = current.bar
+                        other = current.other
+                    } else {
+                        let bars = roots.filter { $0.kind == .bar }
+                        let rest = roots.filter { $0.kind == .other }
+                        bar = bars.count == 1 ? bars.first : nil
+                        other = rest.count == 1 ? rest.first : nil
+                    }
+                }
+            } else {
+                Text("浏览器已断开，请回到扩展重新连接。")
+                Button("关闭") { dismiss() }.buttonStyle(.primary)
+            }
+        }.padding(26).frame(width: 526).disabled(model.busy)
+    }
+
+    private func rootPicker(_ label: String, kind: RootRef.Kind, choices: [RootRef], selection: Binding<RootRef?>) -> some View {
+        let choice = Binding<RootRef?>(get: { selection.wrappedValue }, set: { value in
+            guard !model.busy, selection.wrappedValue != value else { return }
+            approved = nil
+            problem = nil
+            selection.wrappedValue = value
+        })
+        return Picker(label, selection: choice) {
+            Text("不参与").tag(nil as RootRef?)
+            ForEach(choices.filter { $0.kind == kind }) { root in
+                Text("\(root.display) · \(root.syncing ? "账号同步" : "当前配置") · \(root.id)").tag(Optional(root))
+            }
+        }.controlSize(.large)
+    }
+}
+
+private struct ReviewLocation: View {
+    let label: String
+    let location: OperationDetails.Location?
+    @State private var expanded = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 9) {
+            Text(label).captionLabel().frame(width: 58, alignment: .leading)
+            if let location {
+                let item = location.item
+                let long = item.title.count > 24 || location.path.count > 32 || (item.url?.count ?? 0) > 52 ||
+                    item.title.contains(where: \.isNewline) || location.path.contains(where: \.isNewline)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Image(systemName: item.folder ? "folder" : "bookmark").font(.system(size: 11)).foregroundStyle(Color.quiet)
+                        Text(verbatim: item.title.isEmpty ? "（空标题）" : item.title)
+                            .font(.system(size: 13, weight: .semibold)).lineLimit(expanded ? nil : 2)
+                            .truncationMode(.middle).help(item.title)
+                        Spacer(minLength: 2)
+                        if long {
+                            Button(expanded ? "收起" : "展开") { expanded.toggle() }
+                                .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Color.iris).fixedSize()
+                        }
+                    }
+                    Text(verbatim: location.path)
+                        .font(.system(size: 12)).foregroundStyle(Color.strong)
+                        .lineLimit(expanded ? nil : 2).truncationMode(.middle).help(location.path)
+                    if let url = item.url {
+                        Text(verbatim: url).font(.system(size: 11.5)).foregroundStyle(Color.quiet)
+                            .lineLimit(expanded ? nil : 2).truncationMode(.middle).help(url)
+                    }
+                    Text(verbatim: location.identifier)
+                        .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Color.quiet)
+                }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text("已删除").font(.system(size: 13, weight: .medium)).foregroundStyle(Color.rust)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }.fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct ReviewChange: View {
+    let side: Side
+    let operation: BookmarkOperation
+    let details: OperationDetails
+
+    private var action: String {
+        switch operation.kind {
+        case .create: return "新增"
+        case .delete: return "删除"
+        case .move: return "移动"
+        case .update:
+            let renamed = operation.before?.title != operation.after?.title
+            let changedURL = operation.before?.url != operation.after?.url
+            return renamed ? (changedURL ? "改名及更改网址" : "改名") : "更改网址"
+        }
+    }
+
+    var body: some View {
+        let kind = operation.kind
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Tag(text: action, color: kind == .create ? .ocean : kind == .delete ? .rust : .iris)
+                Text("→ " + side.label(for: operation.side)).captionLabel()
+            }
+            if let before = details.before(operation) {
+                ReviewLocation(label: kind == .delete ? "将移除" : "原来", location: before)
+            }
+            if let after = details.after(operation) {
+                ReviewLocation(label: kind == .create ? "将添加" : kind == .move ? "移至" : "改为", location: after)
+            }
+        }.padding(.vertical, 12).padding(.horizontal, 4)
+        DividerLine()
+    }
+}
+
+private struct DirectReview {
+    let id = UUID()
+    let value: DirectPlan
+    let details: OperationDetails
+    let reappearing: Int
+    let modifiesBrowser: Bool
+}
+
+/// A sheet owns one round of work at a time. Reserve the transition before
+/// starting a Task, including the interval before the model becomes busy.
+private struct ReviewFlow {
+    enum Stage { case idle, reading, resolving, backingUp, applying }
+    private(set) var stage = Stage.idle
+    private var started = false
+
+    mutating func begin(_ next: Stage, automatic: Bool = false) -> Bool {
+        guard stage == .idle, next != .idle, !automatic || !started else { return false }
+        if next == .reading { started = true }
+        stage = next
+        return true
+    }
+
+    mutating func finish(_ expected: Stage) {
+        if stage == expected { stage = .idle }
+    }
+}
+
+struct CompareSheet: View {
+    @ObservedObject var model: AppModel
+    let side: Side
+    let backup: BackupRef?
+    let source: Side?
+    @State private var review: DirectReview?
+    @State private var ticket: BackupTicket?
+    @State private var problem: String?
+    @State private var flow = ReviewFlow()
+    @State private var pendingDeletion: UUID?
+    @State private var acknowledge = false
+    @Environment(\.dismiss) var dismiss
+
+    private var busy: Bool { model.busy || flow.stage != .idle }
+
+    var body: some View {
+        // A stable container owns the initial read. Returning from the backup
+        // step must retain the exact review, choices and single-use ticket.
+        VStack(alignment: .leading, spacing: 14) {
+            if flow.stage == .backingUp, let review {
+                BackupStep(model: model, target: side.browser, purpose: .direct,
+                           initialAlias: model.state.links[side]?.instance ?? "",
+                           directSnapshot: review.value.initial[side]) {
+                    flow.finish(.backingUp)
+                } complete: { value in
+                    guard flow.stage == .backingUp, self.review?.id == review.id else { return }
+                    ticket = value
+                    flow.finish(.backingUp)
+                }.disabled(model.busy)
+            } else {
+                comparison.disabled(busy)
+            }
+        }.padding(25).frame(width: 678, height: 640)
+            .interactiveDismissDisabled(busy)
+            .onAppear { read(automatic: true) }
+            .alert(review?.value.plan.isBulkDeletion == true ? "确认大批量删除？" : "确认同步删除？",
+                   isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
+                   presenting: pendingDeletion) { id in
+                Button("回到预览", role: .cancel) {}
+                Button("确认删除 \(review?.value.plan.deletions ?? 0) 项", role: .destructive) {
+                    if let review, review.id == id { commit(review) }
+                }
+            } message: { _ in
+                Text("请核对每条操作的目标和文件夹。浏览器自己的同步可能把删除传播到其他设备。")
+            }
+    }
+
+    private var comparison: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SheetHeader(icon: "arrow.triangle.2.circlepath", title: "\(side.title) 与资料库 · \(review?.value.label ?? "核对书签")",
+                        subtitle: "每项显示将改动的一端。只有浏览器与资料库回读一致后，才更新对照记录。")
+            if let problem { Hint(text: problem, color: .rust) }
+            if let review { changes(review) }
+            else {
+                Spacer()
+                if flow.stage == .reading { HStack { Spacer(); ProgressView("正在读取两端书签…"); Spacer() } }
+                Spacer()
+            }
+            DividerLine()
+            HStack {
+                Button("关闭") { if !busy { dismiss() } }.buttonStyle(.secondaryAction).keyboardShortcut(.cancelAction)
+                Button("重新核对") { read() }.buttonStyle(.lightAction)
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+                if let review, review.value.plan.conflicts.isEmpty {
+                    let need = review.modifiesBrowser && ticket?.available != true
+                    Button(need ? "下一步 · 备份目标" : review.value.plan.operations.isEmpty ? "确认对照记录" : "应用所列变更") {
+                        guard ready(review) else { return }
+                        if need { _ = flow.begin(.backingUp) }
+                        else if review.value.plan.deletions > 0 { pendingDeletion = review.id }
+                        else { commit(review) }
+                    }.buttonStyle(.primary).disabled(review.reappearing > 0 && !acknowledge)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func changes(_ review: DirectReview) -> some View {
+        let value = review.value
+        let plan = value.plan
+        if let ticket, flow.stage == .idle, ticket.available { BackupSummary(ticket: ticket) }
+        else if value.backup != nil || value.recovery || plan.isFirstSync {
+            Hint(text: value.backup != nil ? "恢复会合并资料库、当前浏览器和选定的旧快照。仅补回缺少的项目，保留现有内容。" :
+                "本次只补齐缺少的书签，保留两端原有内容。后续核对才会识别改名、移动和删除。", color: .ocean)
+        }
+        if !plan.conflicts.isEmpty {
+            Hint(text: "有 \(plan.conflicts.count) 个冲突。逐项选择保留哪一端，再确认新的预览。", color: .ember)
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(plan.conflicts) { conflict in
+                        conflictRow(conflict, review: review)
+                    }
+                }.padding(.trailing, 5)
+            }
+        } else {
+            HStack {
+                StatLabel(label: "新增", count: plan.creations, color: .ocean)
+                StatLabel(label: "修改或移动", count: plan.modifications, color: .iris)
+                StatLabel(label: "删除", count: plan.deletions, color: .rust)
+            }
+            if review.reappearing > 0 {
+                Toggle("允许重新合并 \(review.reappearing) 个曾删除或还在核对的项目", isOn: $acknowledge).toggleStyle(.checkbox)
+            }
+            if plan.operations.isEmpty {
+                EmptyNote(icon: "checkmark.circle", title: "两端内容一致", message: "确认后记录本次对应关系，不写入浏览器。")
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(plan.operations) { operation in
+                            ReviewChange(side: side, operation: operation, details: review.details)
+                        }
+                    }.padding(.trailing, 5)
+                }
+            }
+        }
+    }
+
+    private func conflictRow(_ conflict: BookmarkConflict, review: DirectReview) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            Text(side.relabel(conflict.reason)).note()
+            ReviewLocation(label: "上次一致", location: review.details.original(conflict))
+            DividerLine()
+            ForEach(Side.allCases) { candidate in
+                let item = review.details.candidate(candidate, for: conflict)
+                HStack(alignment: .top, spacing: 8) {
+                    ReviewLocation(label: side.label(for: candidate), location: item)
+                    Button(item == nil ? "采用删除" : "采用此项") {
+                        resolve(review, key: conflict.id, prefer: candidate)
+                    }.buttonStyle(.smallAction).fixedSize()
+                }
+            }
+        }.card(padding: 14)
+    }
+
+    private func ready(_ current: DirectReview) -> Bool {
+        !busy && review?.id == current.id && current.value.plan.conflicts.isEmpty &&
+            (current.reappearing == 0 || acknowledge)
+    }
+
+    private func show(_ value: DirectPlan) async throws {
+        let initial = value.initial, plan = value.plan, catalogue = model.state.catalogue
+        let browser = side.browser, projected = value.projectedLibrary
+        let checkHeld = plan.conflicts.isEmpty
+        let (details, held) = await Task.detached(priority: .userInitiated) {
+            let index = OperationDetails(initial: initial, plan: plan)
+            let count = checkHeld ? catalogue.heldReimports(in: projected, source: browser) : 0
+            return (index, count)
+        }.value
+        guard model.state.catalogue.revision == value.revision, model.lockEpoch == value.authorization,
+              model.pairedSession(side)?.id == value.session else {
+            throw Problem("授权、配置或资料库已变化，请重新核对。")
+        }
+        review = DirectReview(value: value, details: details, reappearing: held, modifiesBrowser: value.modifiesBrowser)
+        ticket = nil
+        acknowledge = false
+        problem = nil
+    }
+
+    private func read(automatic: Bool = false) {
+        guard !model.busy, flow.begin(.reading, automatic: automatic) else { return }
+        problem = nil
+        review = nil
+        ticket = nil
+        acknowledge = false
+        pendingDeletion = nil
+        Task {
+            defer { flow.finish(.reading) }
+            do {
+                let value = try await model.makeDirectPlan(side, backup: backup, source: source)
+                try await show(value)
+            } catch { problem = side.relabel(error.localizedDescription) }
+        }
+    }
+
+    private func resolve(_ current: DirectReview, key: String, prefer: Side) {
+        guard !model.busy, review?.id == current.id, flow.begin(.resolving) else { return }
+        Task {
+            defer { flow.finish(.resolving) }
+            do {
+                let value = try model.resolve(current.value, key: key, prefer: prefer)
+                try await show(value)
+            } catch { problem = side.relabel(error.localizedDescription) }
+        }
+    }
+
+    private func commit(_ current: DirectReview) {
+        guard ready(current), !current.modifiesBrowser || ticket?.available == true,
+              flow.begin(.applying) else { return }
+        let approval = ticket
+        Task {
+            defer { review = nil; ticket = nil; flow.finish(.applying) }
+            do {
+                try await model.commitDirect(current.value, ticket: approval)
+                dismiss()
+            } catch { problem = side.relabel(error.localizedDescription) }
+        }
+    }
+}

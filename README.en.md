@@ -1,0 +1,56 @@
+<p align="center"><img src="Extensions/shared/icon128.png" width="88" alt="TwinSync"></p>
+<h1 align="center">TwinSync · 双栖</h1>
+<p align="center">One local library for bookmarks and web passwords on macOS.</p>
+<p align="center">
+  <a href="https://github.com/cyruss648/twinsync/releases/latest">Download for macOS</a> ·
+  <a href="README.md">简体中文</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a>
+</p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Docs/Images/library-dark.png">
+  <img alt="The TwinSync sample bookmark library shows the source browsers for each item" src="Docs/Images/library.png" width="100%">
+</picture>
+
+Keep the reading list you use in Zen alongside the bookmarks you saved in Chrome. Review additions, conflicts and deletions before applying them. TwinSync runs on macOS 14 or later on Apple silicon and Intel Macs. The current interface is in Simplified Chinese.
+
+## Getting started
+
+Download `TwinSync-<version>-macOS.zip` and `SHA256SUMS` from [Releases](https://github.com/cyruss648/twinsync/releases/latest). Verify the [download and signing certificate](Docs/发布.md), unzip and move `TwinSync.app` to Applications. The project uses its own signing certificate. The app has no Apple Developer ID signature or notarization, so macOS may block the first launch. Review [Apple’s guidance](https://support.apple.com/en-us/102445) and verify the source before deciding whether to open it.
+
+Select **体验示例** on the empty bookmark screen to try an in-memory library. For a real migration, start with a test profile and [synthetic records](Examples/).
+
+| Workflow | What happens |
+| --- | --- |
+| Import and organize | Export Netscape bookmark HTML or UTF-8 password CSV from Chrome, Zen, Firefox, Safari, Edge or Brave. Choose **导入**, confirm the source and review the preview. Importing a partial file never implies deletion. |
+| Send a file back | Choose **导出** and the target. Supply a fresh full HTML and CSV from **that target profile**, even for a bookmark-only operation. Explicitly declare a category empty only when it truly is. TwinSync encrypts both originals, reads them back and compares their bytes before making the output available. |
+| Sync bookmarks | Pair Chrome and Zen separately under **浏览器连接**. Review the source first, then the target. The first reconciliation merges items. Later reconciliations use the last verified pairings to detect edits, moves and deletions. Each browser write requires a new backup. |
+| Use a password | Select the extension’s fill action for a supported top-level HTTPS sign-in form, confirm the origin and authorize on your Mac. TwinSync never submits the form. Browser-native password store changes require a file import or manual action in that browser. |
+| Recover | Under **活动与备份**, pick a profile and time, capture the current state, then retrieve the original file. Import rules vary by browser. The operation cannot roll an entire profile back to a point in time. |
+
+**Password CSV files are plain text.** Keep them off cloud drives, verify that skipped records still have a secure copy, then remove the exported files. Passkeys, one-time password seeds, cookies and sessions are outside the migration scope. Passwords live in the local macOS Keychain. Encrypted archives depend on that same user’s Keychain. Bookmarks, including URLs in snapshots, are stored as ordinary local files.
+
+### Optional extensions
+
+Choose **登记本机连接** for each browser. Use the Finder button in TwinSync to locate its bundled extension. For Chrome 134+, use the developer mode “Load unpacked” control at `chrome://extensions/` and select the `chrome` folder. For Zen with Gecko 153+, load `zen/manifest.json` as a [temporary add-on](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/) at `about:debugging#/runtime/this-firefox`. Repeat this step after restarting Zen. Match the profile codes in the pop-up and the app before pairing, then choose the toolbar, other bookmarks or both.
+
+The password export shortcut can request a browser’s official settings page. In Chrome, if Accessibility access is already granted and the official export button can be identified, TwinSync can press it once. Authentication, saving, import confirmation and deletion remain under your control. Opening a browser cannot guarantee which profile it will select.
+
+### Updates and development
+
+**软件更新** (`⌘,`) checks GitHub Releases every 30 minutes by default. Automatic downloading and idle restart are opt-in. Sparkle validates the signed feed and archive. Bookmarks, credentials and backups stay off the update service.
+
+Use a Mac with full Xcode and a Swift 6 toolchain, Node.js 22+ and Python 3.9+. The local build uses ad hoc signing. The output must be a new path.
+
+~~~bash
+git clone https://github.com/cyruss648/twinsync.git
+cd twinsync
+bash Scripts/check.sh
+bash Scripts/build.sh
+python3 -I -B Scripts/smoke.py .work/release/TwinSync.app
+~~~
+
+[System design and recovery](Docs/设计与恢复.md) · [Browser instructions](Docs/浏览器导入与导出.md) · [Release guide](Docs/发布.md) · [Changelog](CHANGELOG.md)
+
+Original code is available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. See [third-party notices](THIRD_PARTY_NOTICES.md).
