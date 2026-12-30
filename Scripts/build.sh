@@ -34,6 +34,15 @@ for component in TwinSync TwinBridge; do
         [[ "$architectures" == *" arm64 "* && "$architectures" == *" x86_64 "* ]] || { echo "Missing slice for $component" >&2; exit 1; }
     fi
     install -m 0755 "$BIN/$component" "$APP/Contents/MacOS/$component"
+    if [[ "$CONFIG" == release ]]; then
+        # Do not ship linker debug maps containing the builder's absolute paths.
+        # SwiftPM may already have ad-hoc signed a slice. Re-sign after staging.
+        executable="$APP/Contents/MacOS/$component"
+        if /usr/bin/codesign --display "$executable" >/dev/null 2>&1; then
+            /usr/bin/codesign --remove-signature "$executable"
+        fi
+        /usr/bin/strip -S "$executable"
+    fi
 done
 install -m 0644 Resources/Info.plist "$APP/Contents/Info.plist"
 # A source archive may have no .git directory. Official packages are built

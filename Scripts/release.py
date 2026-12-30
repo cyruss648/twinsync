@@ -226,6 +226,11 @@ def check_app(app, release, commit, *, previous=False):
         require(plistlib.loads(read(framework / "Resources/Info.plist"))["CFBundleShortVersionString"] == SPARKLE,
                 "应用中的 Sparkle 版本不符。")
     bridge = contents / "MacOS/TwinBridge"
+    for executable in (contents / "MacOS/TwinSync", bridge):
+        binary_data = read(executable, 180 * MIB)
+        require(not any(marker in binary_data for marker in
+                        (b"/Users/", b"/var/folders/", b"/private/tmp/", b"Intermediates.noindex/")),
+                "发布程序中包含构建路径，请先清除调试映射。")
     for binary in (contents / "MacOS/TwinSync", bridge, framework / "Sparkle"):
         arches = run(["/usr/bin/lipo", "-archs", binary], message="无法读取二进制架构。").decode().split()
         require(set(arches) == {"arm64", "x86_64"}, "主程序、桥接程序及 Sparkle 都必须支持两个架构。")

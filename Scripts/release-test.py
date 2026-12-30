@@ -277,6 +277,18 @@ class ArchiveTests(unittest.TestCase):
                 self.assertRaises(r.ReleaseError, r.check_app, self.app, EXAMPLE, REV)
             tool.assert_not_called()
 
+    def test_release_rejects_embedded_build_paths_in_both_executables(self):
+        with patch.object(r, "run") as tool:
+            for name in ("TwinSync", "TwinBridge"):
+                binary = self.app / "Contents/MacOS" / name
+                for path in (b"/Users/test/project", b"/var/folders/xx/test", b"/private/tmp/test",
+                             b"./out/Intermediates.noindex/Release/"):
+                    binary.write_bytes(b"synthetic\0" + path + b"\0other")
+                    with self.assertRaisesRegex(r.ReleaseError, "构建路径"):
+                        r.check_app(self.app, EXAMPLE, REV)
+                binary.write_bytes(b"synthetic")
+            tool.assert_not_called()
+
     def test_rejects_private_files_and_external_links(self):
         with patch.object(r, "run") as tool:
             private = self.app / "Contents/example.csv"
