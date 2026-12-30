@@ -12,10 +12,7 @@ const cleaned = text => typeof text === 'string' ? text.trim().slice(0, 160) : '
 const isRequest = msg => typeof msg?.request === 'string' && msg.request.length > 0 && msg.request.length <= 200;
 const ignore = () => {};
 
-async function instanceID(local) {
-  const { instance } = await local.get('instance');
-  if (typeof instance === 'string' &&
-      /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(instance)) return instance;
+async function saveInstance(local) {
   const id = crypto.randomUUID();
   await local.set({ instance: id });
   return id;
@@ -31,10 +28,12 @@ export function startBridge(api, clock = {
   const side = api.runtime.id === ZEN_ID ? 'zen' : api.runtime.id === CHROME_ID ? 'chrome' : null;
   if (!side) throw new Error('扩展编号不匹配，请重新安装双栖扩展。');
   const { runtime, bookmarks, alarms } = api;
-  let idPromise;
+  const browser = side === 'chrome' ? 'Chrome' : 'Zen';
+  const unlock = `请在 ${browser} 中完成解锁，确认书签页可用后重新连接。`;
+  let cachedID, savingID;
   let connection;
   let phase = 'linking';
-  let detail = '正在连接本机双栖…';
+  let detail;
   let notice;
   let pending;
   let importing = false;
@@ -106,26 +105,55 @@ export function startBridge(api, clock = {
     disconnect(c, hint);
   }
 
+  async function instanceID(c) {
+    if (cachedID) return cachedID;
+    const local = api.storage.local;
+    // A stalled read belongs only to this attempt. A write may already be
+    // durable, so concurrent retries must never generate a second identity.
+    const { instance } = await local.get('instance');
+    if (connection !== c) return;
+    if (typeof instance === 'string' &&
+        /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(instance)) return instance;
+    savingID ??= saveInstance(local).catch(error => { savingID = null; throw error; });
+    return savingID;
+  }
+
+  function waitFor(c, progress, failure) {
+    clock.clearTimeout(c.handshake);
+    detail = progress;
+    c.handshake = clock.setTimeout(() => disconnect(c, failure), 12_000);
+  }
+
   async function connect() {
     if (connection) return;
     clock.clearTimeout(retry);
     const c = { paired: false, epoch: 0, queue: Promise.resolve(), jobs: 0, applied: new Set() };
     connection = c;
     phase = 'linking';
-    detail = '正在连接本机双栖…';
+    let failure = '无法读取扩展存储。' + unlock;
+    const reminder = retries ? unlock : '';
+    waitFor(c, `正在读取 ${browser} 的扩展存储…` + reminder, failure);
     inform();
     try {
+      const instance = await instanceID(c);
+      if (connection !== c) return;
+      cachedID = instance;
+      failure = '无法读取书签目录。' + unlock;
+      waitFor(c, `正在读取 ${browser} 的书签目录…` + reminder, failure);
+      const roots = await discoverRoots(bookmarks, side);
+      if (connection !== c) return;
+      // The native host also has a deadline for hello. Open it only once
+      // the browser has supplied everything needed for the first frame.
+      failure = '无法建立连接。请确认扩展权限，并在双栖中检查连接设置。';
       c.port = runtime.connectNative(HOST);
       c.port.onDisconnect.addListener(() => onDisconnect(c));
       c.port.onMessage.addListener(message => receive(c, message));
-      c.handshake = clock.setTimeout(() => disconnect(c, '本机双栖未响应，正在自动重连。'), 12_000);
-      idPromise ??= instanceID(api.storage.local).catch(error => { idPromise = null; throw error; });
-      const [instance, roots] = await Promise.all([idPromise, discoverRoots(bookmarks, side)]);
-      if (connection !== c) return;
       Object.assign(c, { instance, roots });
-      post(c, { type: 'hello', side, instance, roots });
+      if (post(c, { type: 'hello', side, instance, roots }) && connection === c && phase === 'linking') {
+        waitFor(c, '正在连接本机双栖…', '本机双栖未响应，正在自动重连。');
+      }
     } catch {
-      disconnect(c, '无法建立连接。请确认扩展权限，并在双栖中检查连接设置。');
+      disconnect(c, failure);
     }
   }
 
@@ -236,6 +264,7 @@ export function startBridge(api, clock = {
     if (pending) { inform('请先在双栖中完成上一次操作。'); return; }
     const flow = { type, request: crypto.randomUUID(), expires: clock.now() + TIMEOUT };
     pending = flow;
+    const authorized = () => pending === flow && paired(c) && clock.now() < flow.expires;
     flow.timer = clock.setTimeout(() => {
       if (pending === flow) {
         endRequest();
@@ -244,14 +273,14 @@ export function startBridge(api, clock = {
     }, TIMEOUT);
     let warning = '标签页已变化，请返回要登录的 HTTPS 网站。';
     try {
-      if (!await stillCurrent(api, context)) return;
+      if (!await stillCurrent(api, context) || !authorized()) return;
       const target = { tabId: context.tabId, windowId: context.windowId, origin: context.origin };
       if (type === 'fill') {
         warning = '仅支持当前 HTTPS 页顶层的同源 POST 表单，且需有一个可见的登录密码框。';
         target.documentId = await inspectLogin(api, target);
         if (!target.documentId) return;
       }
-      if (pending !== flow || !paired(c) || clock.now() >= flow.expires) return;
+      if (!authorized()) return;
       flow.target = target;
       flow.sent = true;
       if (post(c, { type, request: flow.request, origin: target.origin })) {

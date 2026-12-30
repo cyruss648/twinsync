@@ -35,6 +35,8 @@ Select **体验示例** on the empty bookmark screen to try an in-memory library
 
 Choose **登记本机连接** for each browser. Use the Finder button in TwinSync to locate its bundled extension. For Chrome 134+, use the developer mode “Load unpacked” control at `chrome://extensions/` and select the `chrome` folder. For Zen with Gecko 153+, load `zen/manifest.json` as a [temporary add-on](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/) at `about:debugging#/runtime/this-firefox`. Repeat this step after restarting Zen. Match the profile codes in the pop-up and the app before pairing, then choose the toolbar, other bookmarks or both.
 
+If the extension stays on **连接中**, open the browser’s bookmark manager in the intended profile. Complete any browser or system unlock prompt, keep TwinSync open and select **重新连接** in the extension. If the storage warning persists, reload the extension while preserving its data and compare the profile codes again. A timeout never counts as an empty bookmark folder.
+
 The password export shortcut can request a browser’s official settings page. In Chrome, if Accessibility access is already granted and the official export button can be identified, TwinSync can press it once. Authentication, saving, import confirmation and deletion remain under your control. Opening a browser cannot guarantee which profile it will select.
 
 ### Updates and development

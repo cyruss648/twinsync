@@ -3,9 +3,150 @@ import assert from 'node:assert/strict';
 import { setImmediate as flush } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { fakeBridge, ids, scopes, target } from './fixtures.mjs';
+import { startBridge } from '../shared/bridge.js';
+import { event, fakeBridge, fakeTime, fixture, ids, scopes, target } from './fixtures.mjs';
+
+// Configure the very first storage call before the background script runs.
+function coldStart(local, side = 'chrome', bookmarks = fixture(side).bookmarks) {
+  const clock = fakeTime(), ports = [];
+  const runtime = {
+    id: ids[side], getURL: path => 'test-extension://local/' + path,
+    onMessage: event(), onStartup: event(), onInstalled: event(),
+    connectNative() {
+      const port = {
+        onDisconnect: event(), onMessage: event(), out: [],
+        postMessage(message) { port.out.push(message); },
+        disconnect() { port.closed = true; }
+      };
+      ports.push(port);
+      return port;
+    }
+  };
+  startBridge({
+    runtime, bookmarks, storage: { local },
+    alarms: { onAlarm: event(), async get() { return {}; } },
+    action: { setBadgeText() {}, setBadgeBackgroundColor() {} }
+  }, clock);
+  const sender = { id: runtime.id, url: runtime.getURL('popup.html') };
+  const popup = (action = 'state') => new Promise(reply =>
+    runtime.onMessage.emit({ type: 'popup', action }, sender, reply));
+  return { clock, ports, popup };
+}
+
+test('a stalled storage read is retried, and a stale empty result cannot replace the saved ID', async () => {
+  const first = Promise.withResolvers(), instance = crypto.randomUUID();
+  let reads = 0, writes = 0;
+  const { clock, ports, popup } = coldStart({
+    async get() { return ++reads === 1 ? first.promise : { instance }; },
+    async set() { writes++; }
+  });
+  await clock.advance(12_000);
+  assert.match((await popup()).detail, /扩展存储.*Chrome.*解锁.*书签页.*重新连接/);
+  assert.equal(ports.length, 0);
+  await clock.advance(1500);
+  assert.equal(ports[0].out[0].instance, instance);
+  first.resolve({});
+  await flush();
+  assert.equal(reads, 2);
+  assert.equal(writes, 0);
+  assert.equal(ports.length, 1);
+  await clock.advance(12_000);
+  assert.match((await popup()).detail, /本机双栖未响应/);
+  assert(ports[0].closed);
+});
+
+test('slow storage and roots each get a fresh deadline before the native reply timer starts', async () => {
+  const read = Promise.withResolvers(), roots = Promise.withResolvers();
+  const { bookmarks } = fixture();
+  const children = await bookmarks.getChildren('0');
+  bookmarks.getChildren = () => roots.promise;
+  const { clock, popup, ports } = coldStart({ get: () => read.promise }, 'chrome', bookmarks);
+  await clock.advance(11_999);
+  read.resolve({ instance: crypto.randomUUID() });
+  await flush();
+  await clock.advance(11_999);
+  assert.match((await popup()).detail, /书签目录/);
+  assert.equal(ports.length, 0);
+  roots.resolve(children);
+  await flush();
+  await clock.advance(11_999);
+  assert.equal(ports[0].out[0].type, 'hello');
+  assert.equal((await popup()).phase, 'linking');
+  await clock.advance(1);
+  assert.match((await popup()).detail, /本机双栖未响应/);
+});
+
+test('reconnects share one slow instance write, even if it commits before its callback', async () => {
+  for (const committed of [false, true]) {
+    const pending = Promise.withResolvers(), writes = [];
+    const { clock, popup, ports } = coldStart({
+      async get() { return committed && writes.length ? writes[0] : {}; },
+      async set(value) { writes.push(value); await pending.promise; }
+    });
+    await flush();
+    await clock.advance(13_500);
+    assert.equal(ports.length, committed ? 1 : 0);
+    if (!committed) {
+      assert.match((await popup()).detail, /扩展存储.*解锁/);
+      await popup('reconnect');
+    }
+    await flush();
+    pending.resolve();
+    await flush();
+    assert.equal(writes.length, 1);
+    assert.equal(ports.length, 1);
+    assert.deepEqual(ports[0].out.map(m => m.instance), [writes[0].instance]);
+  }
+});
+
+test('storage and bookmark exceptions expose only a browser-specific recovery hint', async () => {
+  for (const stage of ['get', 'set', 'roots']) {
+    const fail = async () => { throw new Error('private https://do-not-leak.test/'); };
+    const local = { async get() { return {}; }, async set() {} };
+    const { bookmarks } = fixture('zen');
+    if (stage === 'roots') bookmarks.getChildren = fail;
+    else local[stage] = fail;
+    const { popup, ports } = coldStart(local, 'zen', bookmarks);
+    await flush();
+    const state = await popup();
+    assert.equal(state.phase, 'offline');
+    assert.match(state.detail, stage === 'roots' ? /书签目录.*Zen.*解锁/ : /扩展存储.*Zen.*解锁/);
+    assert.doesNotMatch(JSON.stringify(state), /private|do-not-leak|本机双栖/);
+    assert.equal(ports.length, 0);
+  }
+});
 
 for (const side of ['chrome', 'zen']) {
+  test(side + ' stalled roots time out separately, late roots and status cannot replace a new session', async () => {
+    const { bookmarks, calls } = fixture(side);
+    const first = Promise.withResolvers(), original = bookmarks.getChildren;
+    bookmarks.getChildren = () => { bookmarks.getChildren = original; return first.promise; };
+    const instance = crypto.randomUUID();
+    const { clock, ports, popup } = coldStart({ async get() { return { instance }; } }, side, bookmarks);
+    await flush();
+    assert.match((await popup()).detail, /书签目录/);
+    await clock.advance(12_000);
+    const state = await popup();
+    assert.equal(state.phase, 'offline');
+    assert.match(state.detail, /书签目录.*解锁.*书签页.*重新连接/);
+    assert(state.detail.includes(side === 'chrome' ? 'Chrome' : 'Zen'));
+    assert.equal(ports.length, 0);
+    await clock.advance(1500);
+    assert.equal(ports[0].out[0].instance, instance);
+    await popup('reconnect');
+    await flush();
+    assert(ports[0].closed);
+    ports[1].onMessage.emit({ type: 'status', paired: true });
+    first.resolve([]);
+    ports[0].onMessage.emit({ type: 'status', paired: false });
+    ports[0].onDisconnect.emit();
+    await clock.advance(12_000);
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].out, ports[0].out);
+    assert.equal((await popup()).phase, 'connected');
+    assert(!calls.includes('tree'));
+  });
+
   test(side + ' manifest pins the native origin and does not request persistent site permissions', async () => {
     const source = new URL('../' + side + '/manifest.json', import.meta.url);
     const manifest = JSON.parse(await readFile(source, 'utf8'));
@@ -187,6 +328,35 @@ test('only the extension popup can initiate vault actions', async () => {
   await port.send({ type: 'result', request: vault.request, message: '已取消' });
   assert.equal((await popup('state')).pending, false);
 });
+
+for (const reason of ['unpaired', 'disconnected', 'expired']) {
+  test('a delayed tab check after ' + reason + ' cannot inspect the form or disturb a new request', async () => {
+    const { api, ports, clock, popup, current, injections } = await fakeBridge();
+    await ports[0].pair();
+    const lookup = Promise.withResolvers(), get = api.tabs.get;
+    api.tabs.get = () => lookup.promise;
+    const old = popup('fill');
+    await flush();
+    assert.equal((await popup('state')).pending, true);
+    if (reason === 'unpaired') await ports[0].pair(false);
+    if (reason === 'disconnected') {
+      ports[0].onDisconnect.emit();
+      await clock.advance(1500);
+    }
+    if (reason === 'expired') await clock.advance(120_000);
+    api.tabs.get = get;
+    const live = ports.at(-1);
+    await live.pair();
+    const active = await popup('manage');
+    assert.equal(active.pending, true);
+    assert.equal(live.out.at(-1).type, 'manage');
+    lookup.resolve({ ...current });
+    await old;
+    assert.equal(injections.length, 0);
+    assert(!ports.some(port => port.out.some(m => m.type === 'fill')));
+    assert.deepEqual(await popup('state'), active);
+  });
+}
 
 test('one credential response fills only the original top document and never persists or echoes a secret', async () => {
   const { ports, popup, queries, storage, injections } = await fakeBridge();
