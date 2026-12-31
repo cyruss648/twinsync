@@ -74,7 +74,7 @@ struct ExtensionControls: View {
                     }
                 }
                 Spacer(minLength: 0)
-                if let session {
+                if let session, side == .chrome || manager.zenPackage == .absent {
                     Button(instructionsVisible ? "收起安装步骤" : session.build.managed ? "查看安装步骤" : "切换到固定目录") {
                         instructionsVisible.toggle()
                     }.buttonStyle(.lightAction)
@@ -108,6 +108,8 @@ struct ExtensionControls: View {
                 let advice = side == .chrome ? "请确认开发者模式和扩展仍已开启，再重试或从固定目录重新加载。" :
                     "请在 Zen 空闲时重试。若已重启 Zen，需从固定目录重新临时载入。"
                 message(reason + advice, color: .ember)
+            } else if let session, side == .zen, !session.build.managed, session.build.installation == .unknown {
+                message("尚未确认是从固定目录加载的临时扩展。请在 Zen 中核对安装方式。", color: .ember)
             } else if let session, !session.build.managed {
                 message(session.build.version == nil ?
                         "旧扩展未报告版本。请从固定目录加载一次。已使用该目录时，在浏览器中点「\(side == .chrome ? "重新加载" : "重载")」。" :

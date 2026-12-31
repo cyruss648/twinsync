@@ -17,6 +17,32 @@ enum BrowserEntry {
         try await open(browser, requestExport: true)
     }
 
+    /// Forward exactly one bundled XPI to the verified Zen application. The
+    /// browser owns all prompts, signature checks, installation and updates.
+    static func openZenInstaller(_ installer: ZenInstaller, validate: () async throws -> Void) async throws {
+        guard !busy else { throw Problem("正在打开浏览器，请稍后再试。") }
+        busy = true
+        defer { busy = false }
+        let target = PasswordManagerTarget(.zen)
+        let workspace = NSWorkspace.shared
+        let manual = "可复制 XPI 路径，在 Zen 打开 about:addons，点齿轮并从文件安装。"
+        guard let app = workspace.urlForApplication(withBundleIdentifier: target.identifier),
+              await Task.detached(operation: { target.isOfficial(at: app) }).value else {
+            throw Problem("未找到签名匹配的 Zen，已停止打开。\(manual)")
+        }
+        try await validate()
+        try Task.checkCancellation()
+        let options = NSWorkspace.OpenConfiguration()
+        options.activates = true
+        options.addsToRecentItems = false
+        options.promptsUserIfNeeded = false
+        options.allowsRunningApplicationSubstitution = false
+        guard let running = try? await workspace.open([installer.url], withApplicationAt: app, configuration: options),
+              running.bundleIdentifier == target.identifier, !running.isTerminated else {
+            throw Problem("未能确认 Zen 已打开安装包。请先查看浏览器提示。\(manual)")
+        }
+    }
+
     private static func managerPath(_ browser: VaultBrowser) -> String {
         switch browser {
         case .chrome, .zen, .firefox, .brave:

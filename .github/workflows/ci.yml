@@ -4,10 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       verify_tag:
-        description: 'Public latest tag to recheck (e.g. v1.1.0). Leave empty for a signing rehearsal.'
+        description: 'Public latest tag to recheck (e.g. v1.1.1). Leave empty for a signing rehearsal.'
         type: string
         required: false
         default: ''
+      sign_zen:
+        description: 'Submit this Zen version for unlisted Mozilla signing if missing, then save the verified XPI for testing.'
+        type: boolean
+        required: false
+        default: false
   pull_request:
     branches: [main]
   push:
@@ -19,7 +24,7 @@ permissions:
 
 concurrency:
   group: twinsync-${{ github.event_name }}-${{ github.ref_type == 'tag' && 'release' || github.ref }}${{ inputs.verify_tag != '' && '-verify' || '' }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' }}
 
 jobs:
   check:
@@ -59,7 +64,10 @@ jobs:
       deployment: false
     # Both signing jobs present a real SwiftUI window before and after archiving.
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 65
+    concurrency: &signing_queue
+      group: twinsync-zen-signing
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -73,10 +81,29 @@ jobs:
           set -euo pipefail
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           python3 -I -B Scripts/release.py preflight --tag "$GITHUB_REF_NAME"
+      - &zen_source
+        name: Build the registered Zen payload without credentials
+        run: python3 -I -B Scripts/zen_package.py build "$RUNNER_TEMP/zen-source.zip"
+      - &zen_sign
+        name: Retrieve or request Mozilla unlisted signing
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          ALLOW_SUBMIT: ${{ github.event_name == 'push' && github.ref_type == 'tag' || inputs.sign_zen == true }}
+        run: |
+          set -euo pipefail
+          umask 077
+          args=(--source "$RUNNER_TEMP/zen-source.zip" --output "$RUNNER_TEMP/TwinSync-Zen.xpi")
+          if [[ "$ALLOW_SUBMIT" == true ]]; then args+=(--allow-submit); fi
+          python3 -I -B Scripts/zen_amo.py "${args[@]}"
+      - &zen_verify
+        name: Verify AMO trust root, signed identity and exact extension bytes
+        run: python3 -I -B Scripts/zen_package.py verify "$RUNNER_TEMP/TwinSync-Zen.xpi"
       - &stage
         name: Stage the universal app without signing secrets
         env:
           TWIN_STAGE_ONLY: '1'
+          TWIN_ZEN_XPI: ${{ runner.temp }}/TwinSync-Zen.xpi
           TWIN_BUILD_ROOT: ${{ runner.temp }}/twinsync-build
           CONFIGURATION: release
           UNIVERSAL: '1'
@@ -116,11 +143,28 @@ jobs:
           /usr/bin/ditto -x -k "$RUNNER_TEMP/twinsync-release/TwinSync-$version-macOS.zip" "$dest"
           python3 -I -B Scripts/smoke.py "$dest/TwinSync.app"
       - name: Verify the draft, publish it and verify the public downloads
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 -I -B Scripts/release.py publish --tag "$GITHUB_REF_NAME" \
             --out "$RUNNER_TEMP/twinsync-release"
+      # A signed rebuild may produce different bytes. Preserve the original
+      # six public assets only when this final publication step fails.
+      - name: Preserve the original files for draft recovery
+        if: failure() && steps.publish.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TwinSync-recovery-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/twinsync-release/TwinSync-*-macOS.zip
+            ${{ runner.temp }}/twinsync-release/TwinSync-Zen-*.xpi
+            ${{ runner.temp }}/twinsync-release/zen-updates.json
+            ${{ runner.temp }}/twinsync-release/appcast.xml
+            ${{ runner.temp }}/twinsync-release/SHA256SUMS
+            ${{ runner.temp }}/twinsync-release/RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 3
 
   rehearse:
     if: >-
@@ -132,7 +176,8 @@ jobs:
       name: signing
       deployment: false
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 65
+    concurrency: *signing_queue
     permissions:
       contents: read
     steps:
@@ -145,6 +190,17 @@ jobs:
           test -z "$(git status --porcelain)"
           version="$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
           python3 -I -B Scripts/release.py check-history --tag "v$version"
+      - *zen_source
+      - *zen_sign
+      - *zen_verify
+      - name: Keep just the verified Zen installer for a restart test
+        if: inputs.sign_zen == true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TwinSync-Zen-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/TwinSync-Zen.xpi
+          if-no-files-found: error
+          retention-days: 1
       - *stage
       - *sign
       - *launch

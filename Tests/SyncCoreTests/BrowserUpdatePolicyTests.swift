@@ -42,6 +42,31 @@ final class BrowserUpdatePolicyTests: XCTestCase {
         }
     }
 
+    func testBrowserInstallationIsReportedOnlyForConsistentZenHello() {
+        for managed: Bool? in [false, nil] {
+            let normal = BrowserBuild(version: "1.0.4", managed: managed, side: .zen, installation: .normal)
+            XCTAssertEqual(normal.installation, .normal)
+            XCTAssertFalse(normal.managed)
+            for current: String? in [nil, "1.0.3", "1.0.10"] {
+                XCTAssertEqual(next(current, normal), .none)
+            }
+            var reload = BrowserReload()
+            XCTAssertNil(start(&reload, from: normal, manual: true))
+        }
+        for report in [BrowserBuild.Installation.normal, .unknown, .development] {
+            XCTAssertEqual(BrowserBuild(version: "1.0.3", managed: true, side: .chrome, installation: report), old)
+            XCTAssertEqual(BrowserBuild(version: "1.0.3", managed: false, side: .chrome, installation: report), unmanaged)
+            XCTAssertEqual(BrowserBuild(version: "bad", managed: true, side: .zen, installation: report), legacy)
+        }
+        XCTAssertEqual(BrowserBuild(version: nil, managed: false, side: .zen, installation: .normal), legacy)
+        XCTAssertEqual(BrowserBuild(version: "1.0.3", managed: true, side: .zen, installation: .normal), unmanaged)
+        XCTAssertEqual(BrowserBuild(version: "1.0.3", managed: true, side: .zen, installation: .unknown), unmanaged)
+        XCTAssertEqual(BrowserBuild(version: "1.0.3", managed: true, side: .zen), old)
+        let temporary = BrowserBuild(version: "1.0.3", managed: true, side: .zen, installation: .development)
+        XCTAssertEqual(temporary.installation, .development)
+        XCTAssertEqual(next("1.0.10", temporary), .reload)
+    }
+
     func testAutomaticFilesUseBundleOnlyAndNeverDowngrade() {
         for peer: BrowserBuild? in [nil, old, legacy, unmanaged, new] {
             XCTAssertEqual(next(nil, peer), .install)

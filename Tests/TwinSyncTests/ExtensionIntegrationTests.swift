@@ -19,7 +19,7 @@ final class ExtensionIntegrationTests: XCTestCase {
         var manager: BrowserExtensions { model.extensions }
         var library: URL { base.appendingPathComponent("library") }
 
-        init() throws {
+        init(openZen: BrowserExtensions.ZenOpener? = nil) throws {
             // Keep sockaddr_un below the Darwin path limit on hosted runners.
             base = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
                 .appendingPathComponent("twinsync-\(UUID().uuidString)", isDirectory: true)
@@ -29,7 +29,9 @@ final class ExtensionIntegrationTests: XCTestCase {
                                                     attributes: [.posixPermissions: 0o700])
             defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             files = ExtensionFiles(resources: resources, support: support)
-            let manager = BrowserExtensions(files: files, defaults: defaults)
+            let manager = BrowserExtensions(files: files, defaults: defaults, openZen: openZen ?? { _, _ in
+                XCTFail("Unexpected browser launch")
+            })
             model = AppModel(directory: base.appendingPathComponent("library"), listen: false, extensions: manager)
             XCTAssertNil(model.fatal)
             try bundle("1.0.3")
@@ -66,6 +68,16 @@ final class ExtensionIntegrationTests: XCTestCase {
             try JSONEncoder().encode(catalog).write(to: index)
         }
 
+        var xpi: URL { resources.appendingPathComponent("TwinSync-Zen.xpi") }
+
+        func packageZen(_ version: String) throws {
+            try bundle(version, side: .zen)
+            // A synthetic header and bytes suffice for path and identity tests.
+            // Packaging and browser signature checks are a separate layer.
+            let data = Data([0x50, 0x4b, 0x03, 0x04] + Array(repeating: 0, count: 48))
+            try (data + Data(version.utf8)).write(to: xpi)
+        }
+
         func register(_ sides: Set<Side>) {
             let previous = model.installed
             model.installed = sides
@@ -95,15 +107,17 @@ final class ExtensionIntegrationTests: XCTestCase {
         let profile = UUID().uuidString
         let bar = RootRef(id: "1", title: "Test", kind: .bar)
 
-        func connect(_ version: String?, managed: Bool = true) async throws -> Int32 {
+        func connect(_ version: String?, managed: Bool = true, side: Side = .chrome,
+                     installation: Any? = nil, instance: String? = nil) async throws -> Int32 {
             let fd = try LocalSocket.connect(to: Identity.socket(at: library))
             do {
                 var timeout = timeval(tv_sec: 2, tv_usec: 0)
                 setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
-                var hello: [String: Any] = ["type": "hello", "side": "chrome", "instance": profile,
+                var hello: [String: Any] = ["type": "hello", "side": side.rawValue, "instance": instance ?? profile,
                     "roots": [["id": bar.id, "title": bar.title, "kind": "bar", "syncing": false]]]
                 if let version { hello["extensionVersion"] = version; hello["managed"] = managed }
-                try Frame.write(Data("chrome".utf8), to: fd)
+                if let installation { hello["installation"] = installation }
+                try Frame.write(Data(side.rawValue.utf8), to: fd)
                 try Frame.write(JSONSerialization.data(withJSONObject: hello), to: fd)
                 try await wait { self.model.sessions.count == 1 }
                 let first = try read(fd)
@@ -119,6 +133,259 @@ final class ExtensionIntegrationTests: XCTestCase {
         func pair() throws {
             let session = try XCTUnwrap(model.sessions.first)
             try model.bind(session, link: BrowserLink(instance: profile, bar: bar, other: nil))
+        }
+    }
+
+    func testZenStatusComparesTheActualPairedBuildWithLocalPackageOnly() {
+        func status(_ version: String?, method: BrowserBuild.Installation, managed: Bool = false,
+                    bundled: String? = "1.0.10") -> ZenInstallationStatus {
+            let build = BrowserBuild(version: version, managed: managed, side: .zen, installation: method)
+            return ZenInstallationStatus(build: build, packageVersion: bundled)
+        }
+        XCTAssertEqual(ZenInstallationStatus(build: nil, packageVersion: "1.0.10"), .disconnected)
+        XCTAssertEqual(status("1.0.4", method: .normal), .updateAvailable)
+        XCTAssertEqual(status("1.0.10", method: .normal), .matches)
+        XCTAssertEqual(status("1.0.11", method: .normal), .newer)
+        XCTAssertEqual(status("1.0.4", method: .normal, bundled: nil), .installed)
+        XCTAssertEqual(status("1.0.4", method: .development), .temporary)
+        XCTAssertEqual(status("1.0.4", method: .unknown), .unknown)
+        XCTAssertEqual(status(nil, method: .normal), .unknown)
+        XCTAssertEqual(status("bad", method: .normal), .unknown)
+        XCTAssertEqual(status("1.0.4", method: .normal, managed: true), .unknown)
+        XCTAssertFalse(ZenInstallationStatus.awaitingPairing.mayOfferInstallation)
+        XCTAssertFalse(ZenInstallationStatus.matches.mayOfferInstallation)
+        XCTAssertFalse(ZenInstallationStatus.newer.mayOfferInstallation)
+        XCTAssertTrue(ZenInstallationStatus.updateAvailable.mayOfferInstallation)
+        let old = BrowserBuild(version: "1.0.3", managed: true, side: .zen)
+        XCTAssertEqual(ZenInstallationStatus(build: old, packageVersion: "1.0.4"), .temporary)
+    }
+
+    @MainActor func testZenManualLocationStillWorksBeforeRegistrationWithoutOpeningTheBrowser() async throws {
+        let test = try Fixture()
+        defer { test.finish() }
+        try test.packageZen("1.0.4")
+        test.register([])
+        test.manager.request([.zen])
+        try await test.settle()
+        let installer = try XCTUnwrap(test.manager.zenPackage.installer)
+        test.manager.perform(.openInstaller(installer), side: .zen)
+        try await test.settle()
+        XCTAssertTrue(test.model.toast?.contains("登记本机连接") == true)
+        var url: URL?
+        test.manager.perform(.locateInstaller(installer), side: .zen) { url = $0 }
+        try await test.settle()
+        XCTAssertEqual(url, test.xpi)
+        XCTAssertFalse(test.model.installed.contains(.zen))
+        XCTAssertNil(test.model.state.links[.zen])
+    }
+
+    @MainActor func testZenInstallerRequiresExplicitActionAndRechecksTheFileBeforeOpening() async throws {
+        var opened = [URL]()
+        let test = try Fixture(openZen: { installer, validate in
+            try await validate()
+            opened.append(installer.url)
+        })
+        defer { test.finish() }
+        try test.packageZen("1.0.4")
+        test.register([.zen])
+        try await test.settle()
+        let manager = test.manager
+        let installer = try XCTUnwrap(manager.zenPackage.installer)
+        XCTAssertEqual(manager.zenStatus, .disconnected)
+        XCTAssertTrue(opened.isEmpty)
+        manager.perform(.openInstaller(installer), side: .chrome)
+        XCTAssertNil(manager.working)
+        manager.perform(.openInstaller(installer), side: .zen)
+        try await test.settle()
+        XCTAssertEqual(opened, [test.xpi])
+        XCTAssertEqual(manager.zenStatus, .disconnected)
+        XCTAssertNil(test.model.state.links[.zen])
+        XCTAssertTrue(test.model.toast?.contains("已请求") == true)
+        try (Data(contentsOf: test.xpi) + Data([42])).write(to: test.xpi)
+        manager.perform(.openInstaller(installer), side: .zen)
+        try await test.settle()
+        XCTAssertNotNil(test.model.error)
+        XCTAssertEqual(opened, [test.xpi])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: test.support.path))
+    }
+
+    @MainActor func testZenConnectionArrivingDuringOpenRequiresPairingInsteadOfReinstallation() async throws {
+        weak var fixture: Fixture?
+        var fd: Int32 = -1
+        let test = try Fixture(openZen: { _, validate in
+            let peer = try XCTUnwrap(fixture)
+            fd = try await peer.connect("1.0.3", managed: false, side: .zen, installation: "normal")
+            try await validate()
+            XCTFail("An unpaired connection must stop the pending installation request")
+        })
+        fixture = test
+        defer {
+            if fd >= 0 { close(fd) }
+            test.finish()
+        }
+        try test.packageZen("1.0.4")
+        test.register([.zen])
+        try await test.settle()
+        try test.startServer()
+        let installer = try XCTUnwrap(test.manager.zenPackage.installer)
+        test.manager.perform(.openInstaller(installer), side: .zen)
+        try await test.settle()
+        XCTAssertEqual(test.manager.zenStatus, .awaitingPairing)
+        XCTAssertNil(test.model.pairedSession(.zen))
+        XCTAssertNotNil(test.model.error)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: test.support.path))
+    }
+
+    @MainActor func testZenInstallerDoesNotReadDebugDirectoryOrRevealReplacedFile() async throws {
+        let test = try Fixture()
+        defer { test.finish() }
+        try test.packageZen("1.0.4")
+        let manager = test.manager
+        test.register([.zen])
+        try await test.settle()
+        let installer = try XCTUnwrap(manager.zenPackage.installer)
+        XCTAssertEqual(installer.version, "1.0.4")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: test.support.path))
+        let blocked = test.support.appendingPathComponent("TwinSync Extensions/current/zen")
+        try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: blocked.appendingPathComponent("extra"))
+        XCTAssertThrowsError(try test.files.inspect(.zen))
+        var located: URL?
+        manager.perform(.locateInstaller(installer), side: .zen) { located = $0 }
+        try await test.settle()
+        XCTAssertEqual(located, test.xpi)
+        XCTAssertNil(manager[.zen].problem)
+        located = nil
+        try (Data(contentsOf: test.xpi) + Data([42])).write(to: test.xpi)
+        manager.perform(.locateInstaller(installer), side: .zen) { located = $0 }
+        try await test.settle()
+        XCTAssertNil(located)
+        XCTAssertNotNil(test.model.error)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blocked.path), ["extra"])
+    }
+
+    @MainActor func testInstalledZenSurvivesReconnectWithoutTouchingTemporaryBackups() async throws {
+        let test = try Fixture()
+        defer { test.finish() }
+        let manager = test.manager
+        try test.bundle("1.0.2", side: .zen)
+        _ = try test.files.install(.zen)
+        try test.bundle("1.0.3", side: .zen)
+        _ = try test.files.install(.zen)
+        try test.packageZen("1.0.4")
+        let debug = try test.files.inspect(.zen)
+        test.register([.zen])
+        try await test.settle()
+        XCTAssertEqual(try test.files.inspect(.zen), debug)
+        try test.startServer()
+        let fd = try await test.connect("1.0.4", managed: false, side: .zen, installation: "normal")
+        defer { close(fd) }
+        XCTAssertNil(test.model.pairedSession(.zen))
+        XCTAssertFalse(try XCTUnwrap(test.model.sessions.first).paired)
+        XCTAssertEqual(manager.zenStatus, .awaitingPairing)
+        manager.perform(.openInstaller(try XCTUnwrap(manager.zenPackage.installer)), side: .zen)
+        XCTAssertNil(manager.working)
+        try test.pair()
+        try await test.settle()
+        XCTAssertEqual(try test.read(fd)["paired"] as? Bool, true)
+        let first = try XCTUnwrap(test.model.pairedSession(.zen))
+        XCTAssertEqual(first.build.installation, .normal)
+        XCTAssertEqual(manager.zenStatus, .matches)
+        XCTAssertFalse(first.canReload)
+        shutdown(fd, SHUT_RDWR)
+        try await test.wait { test.model.sessions.isEmpty }
+        try test.packageZen("1.0.5")
+        let untouched = try test.files.inspect(.zen)
+        XCTAssertEqual(untouched.current, debug.current)
+        XCTAssertEqual(untouched.backups, debug.backups)
+        XCTAssertEqual(untouched.target, debug.target)
+        XCTAssertEqual(untouched.bundled, "1.0.5")
+        manager.request([.zen])
+        try await test.settle()
+        let next = try await test.connect("1.0.4", managed: false, side: .zen, installation: "normal")
+        defer { close(next) }
+        try await test.settle()
+        let second = try XCTUnwrap(test.model.pairedSession(.zen))
+        XCTAssertTrue(second.paired)
+        XCTAssertNotEqual(first.id, second.id)
+        XCTAssertEqual(first.instance, second.instance)
+        XCTAssertEqual(manager.zenPackage.installer?.version, "1.0.5")
+        XCTAssertEqual(manager.zenStatus, .updateAvailable)
+        XCTAssertNil(manager[.zen].inventory)
+        manager.confirmRollback(.zen, to: "1.0.2")
+        XCTAssertNil(test.model.confirmation)
+        for action in [BrowserExtensions.Action.install, .backup, .locate, .reload, .rollback("1.0.2")] {
+            manager.perform(action, side: .zen, expecting: untouched) { _ in XCTFail("Unexpected directory callback") }
+            XCTAssertNil(manager.working)
+        }
+        XCTAssertTrue(manager[.zen].automatic)
+        XCTAssertFalse(manager.waiting)
+        XCTAssertEqual(try test.files.inspect(.zen), untouched)
+        var byte: UInt8 = 0
+        XCTAssertEqual(recv(next, &byte, 1, MSG_DONTWAIT | MSG_PEEK), -1)
+        XCTAssertEqual(errno, EAGAIN)
+        shutdown(next, SHUT_RDWR)
+        try await test.wait { test.model.sessions.isEmpty }
+        let different = try await test.connect("1.0.5", managed: false, side: .zen, installation: "normal",
+                                               instance: UUID().uuidString)
+        defer { close(different) }
+        XCTAssertNil(test.model.pairedSession(.zen))
+        XCTAssertEqual(manager.zenStatus, .awaitingPairing)
+        XCTAssertEqual(test.model.state.links[.zen]?.instance, test.profile)
+        XCTAssertFalse(try XCTUnwrap(test.model.sessions.first).paired)
+    }
+
+    @MainActor func testTemporaryZenCanUpdateAndSwitchToBrowserInstallationWithoutFalseConfirmation() async throws {
+        let test = try Fixture()
+        defer { test.finish() }
+        let manager = test.manager
+        try test.packageZen("1.0.4")
+        test.register([.zen])
+        try await test.settle()
+        manager.perform(.locate, side: .zen)
+        try await test.settle()
+        XCTAssertEqual(manager[.zen].inventory?.target.lastPathComponent, "manifest.json")
+        try test.startServer()
+        let temporary = try await test.connect("1.0.4", side: .zen, installation: "development")
+        defer { close(temporary) }
+        try test.pair()
+        try await test.settle()
+        XCTAssertEqual(try test.read(temporary)["paired"] as? Bool, true)
+        XCTAssertTrue(try XCTUnwrap(test.model.pairedSession(.zen)).canReload)
+        try test.packageZen("1.0.5")
+        manager.request([.zen])
+        try await test.settle()
+        XCTAssertEqual(manager[.zen].inventory?.backups, ["1.0.4"])
+        XCTAssertEqual(try test.read(temporary)["targetVersion"] as? String, "1.0.5")
+        XCTAssertTrue(manager.waiting)
+        shutdown(temporary, SHUT_RDWR)
+        try await test.wait { test.model.sessions.isEmpty }
+        let installed = try await test.connect("1.0.5", managed: false, side: .zen, installation: "normal")
+        defer { close(installed) }
+        try await test.settle()
+        XCTAssertFalse(manager.waiting)
+        XCTAssertNil(manager[.zen].reload.failure)
+        XCTAssertNil(manager[.zen].inventory)
+        XCTAssertNotEqual(test.model.toast, "Zen 已确认加载扩展 1.0.5。")
+        XCTAssertEqual(try test.files.inspect(.zen).backups, ["1.0.4"])
+    }
+
+    @MainActor func testUnknownInstallationCannotAuthorizeReloadOrGrantPairing() async throws {
+        let test = try Fixture()
+        defer { test.finish() }
+        try test.packageZen("1.0.4")
+        test.register([.zen])
+        try await test.settle()
+        try test.startServer()
+        for report: Any in ["other", "unknown", "normal", 7] {
+            let fd = try await test.connect("1.0.4", managed: true, side: .zen, installation: report)
+            defer { close(fd) }
+            let peer = try XCTUnwrap(test.model.sessions.first)
+            XCTAssertEqual(peer.build.installation, .unknown)
+            XCTAssertFalse(peer.build.managed)
+            XCTAssertFalse(peer.paired)
+            shutdown(fd, SHUT_RDWR)
+            try await test.wait { test.model.sessions.isEmpty }
         }
     }
 

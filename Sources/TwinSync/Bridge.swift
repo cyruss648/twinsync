@@ -15,6 +15,7 @@ struct FromExtension: Decodable {
     var ok: Bool?
     var extensionVersion: String?
     var managed: Bool?
+    var installation: BrowserBuild.Installation?
 }
 
 private struct ToExtension: Encodable {
@@ -212,8 +213,9 @@ final class BridgeServer {
         timeout.tv_sec = 0
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
         let session = DispatchQueue.main.sync {
-            let session = BrowserSession(channel, side: side, instance: instance, roots: roots,
-                                         build: BrowserBuild(version: hello.extensionVersion, managed: hello.managed))
+            let build = BrowserBuild(version: hello.extensionVersion, managed: hello.managed,
+                                     side: side, installation: hello.installation)
+            let session = BrowserSession(channel, side: side, instance: instance, roots: roots, build: build)
             receive(session)
             return session
         }

@@ -24,6 +24,10 @@ python3 -I -B Scripts/release-test.py
 
 浏览器扩展的共享实现位于 `Extensions/shared`。只需修改一次共享源码。使用 `bash Extensions/build.sh .work/extensions` 生成两个可加载目录。请勿把运行过的浏览器配置或修改后的已签名应用提交到仓库。
 
+## 检查 Zen 安装包
+
+开发时可用未签名版本临时调试，签名只在发布流程中进行。使用虚构测试资料。先运行 `mkdir -p .work`，并确认目标 ZIP 尚不存在。提交前可用 `python3 -I -B Scripts/zen_package.py build .work/zen-source.zip` 查看送签结果。已签名 XPI 可通过 `python3 -I -B Scripts/zen_package.py verify /path/to/TwinSync-Zen.xpi` 与仓库源码比对。CI 使用同一检查逻辑。请勿上传任何个人配置、凭据、签名密钥或测试用导出文件。需要为新版本发起真实 Mozilla 提交时，遵循[发布说明](Docs/发布.md)。
+
 ## 提交前
 
 - 用 [Examples](Examples/) 或自行编造的 `.test` 数据复现。删除 URL 中的真实参数、用户名、文件路径和配置编号。请勿提交密码 CSV、浏览器数据库、备份、签名材料、崩溃原文或未经脱敏的截图。

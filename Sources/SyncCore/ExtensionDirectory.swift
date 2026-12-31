@@ -152,6 +152,18 @@ final class ExtensionDirectory {
         return data
     }
 
+    func zenPackage() throws -> Data? {
+        let name = ZenInstaller.filename
+        var info = stat()
+        guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return nil }
+            throw Self.conflict
+        }
+        let data = try entry(name).bytes
+        try verifyPath()
+        return data
+    }
+
     struct Image {
         fileprivate let directory: ExtensionDirectory
         fileprivate let entries: [String: Entry]

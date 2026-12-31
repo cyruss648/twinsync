@@ -103,6 +103,29 @@ test('an older delayed popup poll cannot overwrite a newer action response', asy
   assert.equal(items.extension.dataset.managed, 'true');
 });
 
+test('Zen popup separates browser updates, temporary use and unknown installs without asserting a signature', async t => {
+  const { items, state, poll } = await popup(t);
+  Object.assign(state, { side: 'zen', managed: false, installation: 'normal' });
+  await poll();
+  assert.equal(items.browser.textContent, 'Zen');
+  assert.match(items.extension.textContent, /8\.9\.0.*正常安装.*浏览器管理/);
+  assert.equal(items.extension.dataset.installation, 'normal');
+  assert.doesNotMatch(items.extension.textContent, /签名|固定目录|临时|迁往/);
+  for (const managed of [true, false]) {
+    state.managed = managed;
+    state.installation = 'development';
+    await poll();
+    assert.match(items.extension.textContent, /临时加载.*重启 Zen.*重新载入/);
+    assert.equal(items.extension.textContent.includes('固定目录'), managed);
+    for (const installation of [undefined, 'unknown', 'admin']) {
+      state.installation = installation;
+      await poll();
+      assert.match(items.extension.textContent, /安装方式未确认/);
+      assert.doesNotMatch(items.extension.textContent, /正常安装|签名|迁往|临时加载/);
+    }
+  }
+});
+
 test('a lost popup response resumes polling without resending the vault action', async t => {
   const { items, requests, state, poll, delay, clock } = await popup(t);
   const lost = Promise.withResolvers();

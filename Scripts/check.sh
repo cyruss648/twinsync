@@ -13,5 +13,7 @@ swift test --scratch-path "$WORK" --disable-automatic-resolution -Xswiftc -warni
 swift build --scratch-path "$WORK" --disable-automatic-resolution -c release -Xswiftc -warnings-as-errors
 node --test Extensions/tests/*.test.mjs
 python3 Scripts/release-test.py
+python3 -I -B Scripts/zen-package-test.py
+python3 -I -B Scripts/zen-amo-test.py
 python3 -I -B Scripts/sign-test.py
 python3 -I -B Scripts/smoke-test.py

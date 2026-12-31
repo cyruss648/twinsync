@@ -3,12 +3,36 @@ import Foundation
 /// A browser can be paired without reporting a version (versions up to 1.0.2).
 /// No value reported by the browser is ever used to select a filesystem path.
 public struct BrowserBuild: Equatable, Sendable {
+    /// Self-reported install method. It is neither a signature check nor a
+    /// pairing grant. Ignore unrecognized values without losing the connection.
+    public enum Installation: String, Decodable, Sendable {
+        case normal, development, unknown
+
+        public init(from decoder: Decoder) throws {
+            let value = try? decoder.singleValueContainer().decode(String.self)
+            self = value.flatMap(Self.init(rawValue:)) ?? .unknown
+        }
+    }
+
     public let version: String?
     public let managed: Bool
+    public let installation: Installation
 
-    public init(version: String?, managed: Bool?) {
+    public init(version: String?, managed: Bool?, side: Side? = nil, installation: Installation? = nil) {
         self.version = version.flatMap { Self.components($0) == nil ? nil : $0 }
-        self.managed = self.version != nil && managed == true
+        // Before 1.0.4 Zen only reported its directory marker. Chrome keeps
+        // using that protocol, independent of any other fields in the hello.
+        if side == .zen, let installation {
+            self.managed = self.version != nil && installation == .development && managed == true
+            if self.version == nil || (installation == .normal && managed == true) {
+                self.installation = .unknown
+            } else {
+                self.installation = installation
+            }
+        } else {
+            self.managed = self.version != nil && managed == true
+            self.installation = .unknown
+        }
     }
 
     static func components(_ value: String) -> [UInt16]? {
@@ -34,7 +58,8 @@ public enum BrowserUpdatePolicy {
     /// session alone cannot authorize an installation, downgrade or switch of path.
     public static func next(registered: Bool, automatic: Bool, current: String?,
                             bundled: String, peer: BrowserBuild?) -> Action {
-        guard registered, automatic, BrowserBuild.components(bundled) != nil else { return .none }
+        guard registered, automatic, peer?.installation != .normal,
+              BrowserBuild.components(bundled) != nil else { return .none }
         guard let current else { return .install }
         if BrowserBuild.older(current, than: bundled) { return .install }
         guard current == bundled, let peer, peer.managed, let running = peer.version,

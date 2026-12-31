@@ -70,6 +70,9 @@ def sample_files(release=EXAMPLE):
     archive = b"synthetic-archive"
     items = {release.archive: archive, "appcast.xml": signed(r.feed_xml(release, len(archive), SIG)),
              "RELEASE_NOTES.md": r.release_notes(release, r.digest(archive))}
+    if release.xpi:
+        items[release.xpi] = b"synthetic-xpi"
+        items[r.zen.FEED_NAME] = r.zen.update_manifest(release.tag, release.extensions.current("zen"), items[release.xpi])
     items["SHA256SUMS"] = r.checksums(items)
     return items
 
@@ -304,7 +307,7 @@ class MetadataTests(unittest.TestCase):
         for name, body in (("release", release), ("rehearse", rehearse)):
             with self.subTest(job=name):
                 self.assertEqual(re.findall(r"^    runs-on: (.*)$", body, re.M), ["macos-26"])
-                self.assertNotIn("github.run_attempt", body)
+                self.assertNotIn("github.run_attempt", body.split("\n    steps:\n")[0])
 
     def test_public_verification_dispatch_is_read_only_and_excludes_signing(self):
         ci = (r.ROOT / ".github/workflows/ci.yml").read_text()
@@ -375,15 +378,49 @@ class MetadataTests(unittest.TestCase):
                      'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
                      'test "$(git rev-parse refs/remotes/origin/main)" = "$GITHUB_SHA"'):
             self.assertIn(rule, rehearsal)
-        for forbidden in ("publish", "contents: write", "GH_TOKEN", "github.token", "upload-artifact",
+        for forbidden in ("publish", "contents: write", "GH_TOKEN", "github.token",
                           "git tag ", "git push", "secrets."):
             self.assertNotIn(forbidden, rehearsal)
-        aliases = ["full_checkout", "stage", "sign", "launch", "prepare", "verify_packaged"]
+        aliases = ["full_checkout", "zen_source", "zen_sign", "zen_verify",
+                   "stage", "sign", "launch", "prepare", "verify_packaged"]
         self.assertEqual(re.findall(r"^      - &(\w+)$", release, re.M), aliases)
         self.assertEqual(re.findall(r"^      - \*(\w+)$", rehearsal, re.M), aliases)
         history = rehearsal.index('release.py check-history --tag "v$version"')
         self.assertLess(rehearsal.index('git status --porcelain'), history)
-        self.assertLess(history, rehearsal.index('- *stage'))
+        self.assertLess(history, rehearsal.index('- *zen_source'))
+
+    def test_amo_submission_is_explicit_and_secrets_are_isolated(self):
+        ci = (r.ROOT / ".github/workflows/ci.yml").read_text()
+        check, signing = ci.split("\n  release:\n")
+        release, rehearsal = signing.split("\n  rehearse:\n")
+        self.assertRegex(check, r"sign_zen:\n[^\n]+\n        type: boolean\n        required: false\n        default: false")
+        self.assertNotIn("AMO_JWT_", check)
+        self.assertIn("inputs.verify_tag == ''", rehearsal)
+        self.assertIn("cancel-in-progress: false", release)
+        self.assertIn("concurrency: *signing_queue", rehearsal)
+        steps = re.split(r"\n      - (?:name: |&\w+\n        name: )", release)
+        amo, = [s for s in steps if "AMO_JWT_" in s]
+        for key in ("AMO_JWT_ISSUER", "AMO_JWT_SECRET"):
+            self.assertIn(key + ": ${{ secrets." + key + " }}", amo)
+        self.assertIn("github.event_name == 'push' && github.ref_type == 'tag' || inputs.sign_zen == true", amo)
+        self.assertIn('if [[ "$ALLOW_SUBMIT" == true ]]; then args+=(--allow-submit); fi', amo)
+        self.assertEqual(amo.count("secrets."), 2)
+        self.assertEqual(amo.count("Scripts/"), 1)
+        self.assertIn("python3 -I -B Scripts/zen_amo.py", amo)
+        self.assertNotIn("github.token", amo)
+        self.assertIn("TWIN_ZEN_XPI: ${{ runner.temp }}/TwinSync-Zen.xpi", release)
+        order = [release.index(text) for text in ("release.py preflight", "zen_package.py build", "zen_amo.py",
+                    "zen_package.py verify", "Scripts/build.sh", "Scripts/sign.py", "release.py publish")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("id: publish", release)
+        self.assertIn("if: failure() && steps.publish.outcome == 'failure'", release)
+        self.assertIn("uses: actions/upload-artifact@", release)
+        self.assertIn("retention-days: 3", release)
+        self.assertIn("if: inputs.sign_zen == true\n        uses: actions/upload-artifact@", rehearsal)
+        self.assertEqual(rehearsal.count("upload-artifact"), 1)
+        self.assertIn("path: ${{ runner.temp }}/TwinSync-Zen.xpi\n", rehearsal)
+        self.assertIn("retention-days: 1", rehearsal)
+        self.assertLess(rehearsal.index("- *zen_verify"), rehearsal.index("upload-artifact"))
 
 
 class ExtensionHistoryTests(unittest.TestCase):
@@ -608,6 +645,63 @@ class ArchiveTests(unittest.TestCase):
                 r.check_app(self.app, EXAMPLE, REV)
             file.chmod(prior)
 
+    def test_xpi_mandatory_only_for_new_releases(self):
+        release = replace(EXAMPLE, version="1.2.0")
+        self.assertIsNone(EXAMPLE.xpi)
+        for version, build in (("1.1.0", 3), ("1.1.1", 4)):
+            prior = replace(EXAMPLE, version=version, build=build)
+            self.assertIsNone(prior.xpi)
+            self.assertEqual(set(prior.names),
+                             {"TwinSync-" + version + "-macOS.zip", "SHA256SUMS", "RELEASE_NOTES.md", "appcast.xml"})
+        self.assertEqual(release.xpi, "TwinSync-Zen-1.10.0.xpi")
+        self.assertEqual(len(set(release.names)), 6)
+        self.assertEqual(len(set(EXAMPLE.names)), 4)
+        target = self.app / "Contents/Resources" / r.zen.BUNDLED
+        target.write_bytes(b"unsigned")
+        with self.assertRaisesRegex(r.ReleaseError, "旧版"):
+            r.check_app(self.app, EXAMPLE, REV)
+        info = self.app / "Contents/Info.plist"
+        info.write_bytes(plistlib.dumps(dict(INFO, CFBundleShortVersionString=release.version)))
+        with self.assertRaisesRegex(r.ReleaseError, "XPI"):
+            r.check_app(self.app, release, REV)
+        target.unlink()
+        with self.assertRaisesRegex(r.ReleaseError, "缺少所需文件"):
+            r.check_app(self.app, release, REV)
+
+    def test_archived_xpi_and_tag_specific_update_json_are_tied_to_app(self):
+        if not Path("/usr/bin/ditto").exists():
+            self.skipTest("Requires the macOS archiver")
+        release = replace(EXAMPLE, version="1.2.0")
+        out = self.tmp / "distribution"
+        xpi = b"synthetic signed file"
+        (self.app / "Contents/Resources" / r.zen.BUNDLED).write_bytes(xpi)
+
+        def mock_sign(tool, path, secret):
+            if path.suffix == ".xml":
+                path.write_bytes(signed(path.read_bytes()))
+            else:
+                return SIG
+
+        with patch.object(r.os, "environ", {"SPARKLE_PRIVATE_KEY": "synthetic", "TWIN_BUILD_ROOT": str(self.tmp)}), \
+                patch.object(r, "signer_path"), patch.object(r, "check_app"), patch.object(r, "sign", side_effect=mock_sign), \
+                patch.object(r, "commit_of", return_value=REV), patch.object(r, "verify_signature"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            r.prepare(self.app, out, release)
+            files = r.verify_files(out, release, REV)
+            self.assertEqual(files[release.xpi], xpi)
+            self.assertEqual(len(files["SHA256SUMS"].splitlines()), 5)
+            self.assertIn(release.url(release.xpi).encode(), files["RELEASE_NOTES.md"])
+            for key in (release.xpi, r.zen.FEED_NAME):
+                with self.subTest(key=key):
+                    bad = dict(files)
+                    bad[key] += b"tampered"
+                    (out / key).write_bytes(bad[key])
+                    (out / "SHA256SUMS").write_bytes(r.checksums(bad))
+                    with self.assertRaisesRegex(r.ReleaseError, "XPI|Zen 更新目录"):
+                        r.verify_files(out, release, REV)
+                    (out / key).write_bytes(files[key])
+                    (out / "SHA256SUMS").write_bytes(files["SHA256SUMS"])
+
     def test_fail_on_bad_arch_or_wrong_certificate(self):
         with patch.object(r, "run", return_value=b"arm64"):
             self.assertRaises(r.ReleaseError, r.check_app, self.app, EXAMPLE, REV)
@@ -680,14 +774,16 @@ class FakeGitHub:
         self.deny_list = False
         self.commit = REV
         self.upload_failed = False
+        self.target = EXAMPLE
+        self.media = {}
 
     def __call__(self, url, *, token, method="GET", payload=None, **kwargs):
         if method != "GET":
             self.writes.append((method, url))
         if token != "fake-token":
             raise AssertionError("Unexpected token")
-        if url.endswith("/git/ref/tags/v1.0.0"):
-            result = {"ref": "refs/tags/v1.0.0", "object": {"type": "commit", "sha": self.commit}}
+        if url.endswith("/git/ref/tags/" + self.target.tag):
+            result = {"ref": "refs/tags/" + self.target.tag, "object": {"type": "commit", "sha": self.commit}}
         elif url.endswith("/git/ref/tags/v0.9.0"):
             result = {"ref": "refs/tags/v0.9.0", "object": {"type": "commit", "sha": PREVIOUS_REV}}
         elif url.startswith(r.API + "/releases?"):
@@ -705,10 +801,11 @@ class FakeGitHub:
             if self.upload_failed:
                 raise r.RequestError("upload status unknown")
             name = url.split("?name=")[1]
+            self.media[name] = kwargs["mime"]
             result = {"name": name, "size": len(payload), "digest": "sha256:" + r.digest(payload), "state": "uploaded"}
             self.release["assets"].append(result)
         elif url == r.API + "/releases/17" and method == "PATCH":
-            if len(self.release["assets"]) != 4 or not self.release["draft"]:
+            if len(self.release["assets"]) != len(self.target.names) or not self.release["draft"]:
                 raise AssertionError("Unexpected publish")
             self.release.update(json.loads(payload))
             result = self.release
@@ -740,6 +837,42 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual([m for m, _ in self.server.writes], ["POST"] * 5 + ["PATCH"])
         self.publisher.publish()
         self.assertEqual(len(self.server.writes), 6)
+
+    def test_all_six_assets_publish_together_and_uncertain_results_are_reconciled(self):
+        release = replace(EXAMPLE, version="1.2.0")
+        files = sample_files(release)
+        publisher = r.Publisher(release, REV, files, "fake-token")
+        self.server.target = release
+        self.server.lose_responses = True
+        publisher.publish()
+        self.assertFalse(self.server.release["draft"])
+        self.assertEqual(self.server.media[release.xpi], "application/x-xpinstall")
+        self.assertEqual(self.server.media[r.zen.FEED_NAME], "application/json")
+        self.assertEqual(set(self.server.media), set(release.names))
+        self.assertEqual([m for m, _ in self.server.writes], ["POST"] * 7 + ["PATCH"])
+        publisher.publish()
+        self.assertEqual(len(self.server.writes), 8)
+
+    def test_both_latest_feeds_must_match_one_anonymous_round(self):
+        release = replace(EXAMPLE, version="1.2.0")
+        files = sample_files(release)
+        calls = []
+
+        def anonymous(url, *, limit):
+            calls.append(url)
+            if url == r.zen.FEED and calls.count(url) == 1:
+                return b"old Zen update"
+            return files[url.split("/")[-1]]
+
+        with patch.object(r, "fetch", side_effect=anonymous):
+            self.assertEqual(r.verify_public(release, REV, files), files)
+        self.assertEqual(calls[:4], [r.FEED, r.zen.FEED] * 2)
+        self.assertCountEqual(calls[4:], [release.url(name) for name in release.names])
+        self.assertFalse(self.server.writes)
+        with patch.object(r, "fetch", side_effect=lambda url, **k: b"wrong" if url == r.zen.FEED
+                          else files[url.split("/")[-1]]), patch.object(r, "verify_files") as verify:
+            self.assertRaises(r.RequestError, r.verify_public, release, REV)
+            verify.assert_not_called()
 
     def test_block_failed_lookup_and_moved_tag(self):
         self.server.deny_list = True

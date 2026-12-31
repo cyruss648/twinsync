@@ -1,6 +1,15 @@
 import CryptoKit
 import Foundation
 
+/// The release pipeline matches the packaged XPI to the bundled manifest
+/// before signing the app. Zen checks the add-on signature at installation.
+public struct ZenInstaller: Equatable, Sendable {
+    static let filename = "TwinSync-Zen.xpi"
+    public let url: URL
+    public let version: String
+    fileprivate let digest: SHA256.Digest
+}
+
 public struct ExtensionInventory: Equatable, Sendable {
     public let bundled: String
     public let current: String?
@@ -23,6 +32,20 @@ public struct ExtensionFiles: Sendable {
     public init(resources: URL?, support: URL = Identity.support) {
         self.resources = resources
         self.support = support
+    }
+
+    /// Resolve only the app resource. A damaged or missing unpacked directory
+    /// in Application Support must not affect a browser-managed installation.
+    public func zenInstaller() throws -> ZenInstaller? {
+        let problem = Problem("无法读取随应用提供的 TwinSync-Zen.xpi。请重新安装完整的双栖应用。")
+        do {
+            guard let resources, let root = try ExtensionDirectory.open(resources),
+                  let data = try root.zenPackage() else { return nil }
+            guard data.count > 30, data.starts(with: [0x50, 0x4b, 0x03, 0x04]) else { throw problem }
+            let version = try Catalog(side: .zen, resources: resources).bundled.version
+            return ZenInstaller(url: resources.appendingPathComponent(ZenInstaller.filename, isDirectory: false),
+                                version: version, digest: SHA256.hash(data: data))
+        } catch { throw problem }
     }
 
     public func inspect(_ side: Side) throws -> ExtensionInventory {

@@ -18,7 +18,8 @@ args=(--scratch-path "$WORK" --disable-automatic-resolution -c "$CONFIG")
 if [[ "${UNIVERSAL:-0}" == 1 ]]; then args+=(--arch arm64 --arch x86_64); fi
 # Only the final signing tool needs the identity, never package resolution or build hooks.
 build_swift() {
-    env -u MACOS_SIGNING_P12_BASE64 -u MACOS_SIGNING_PASSWORD -u SPARKLE_PRIVATE_KEY swift build "${args[@]}" "$@"
+    env -u MACOS_SIGNING_P12_BASE64 -u MACOS_SIGNING_PASSWORD -u SPARKLE_PRIVATE_KEY \
+        -u AMO_JWT_ISSUER -u AMO_JWT_SECRET swift build "${args[@]}" "$@"
 }
 build_swift
 BIN="$(build_swift --show-bin-path)"
@@ -59,6 +60,11 @@ done
 install -m 0644 "$SPARKLE/LICENSE" "$SUPPORT/Sparkle-LICENSE.txt"
 /usr/bin/ditto --norsrc --noextattr "$SPARKLE/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 bash Extensions/build.sh "$SUPPORT/Extensions"
+if [[ -n "${TWIN_ZEN_XPI:-}" ]]; then
+    test -f "$TWIN_ZEN_XPI" && test ! -L "$TWIN_ZEN_XPI" || { echo "Expected a signed XPI file." >&2; exit 1; }
+    install -m 0644 "$TWIN_ZEN_XPI" "$SUPPORT/TwinSync-Zen.xpi"
+    python3 -I -B Scripts/zen_package.py verify "$SUPPORT/TwinSync-Zen.xpi"
+fi
 plutil -lint "$APP/Contents/Info.plist"
 if [[ "${TWIN_STAGE_ONLY:-0}" == 1 ]]; then
     echo "Staged only. Final signing and launch verification are required."

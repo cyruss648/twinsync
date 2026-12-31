@@ -18,6 +18,21 @@ function isVersion(value) {
   return parts.length === 3 && parts.every(p => /^(0|[1-9][0-9]{0,4})$/.test(p) && Number(p) <= 65535);
 }
 
+// Gecko's getSelf() needs no management permission. The installation type
+// describes how this add-on was installed, not its signature or publisher.
+async function zenInstallation(api, clock) {
+  let timer;
+  try {
+    if (typeof api.management?.getSelf !== 'function') return 'unknown';
+    const timeout = new Promise(resolve => { timer = clock.setTimeout(resolve, 250); });
+    const info = await Promise.race([api.management.getSelf(), timeout]);
+    const type = info?.installType;
+    if (type === 'normal' || type === 'development') return type;
+  } catch { /* Older browsers can still use the fixed directory. */ }
+  finally { clock.clearTimeout(timer); }
+  return 'unknown';
+}
+
 // Only the fixed load directory has this local marker. Start alongside storage
 // discovery and bound both the fetch and body read before opening a native port.
 async function managedFolder(runtime, side, clock, fetchResource) {
@@ -60,6 +75,7 @@ export function startBridge(api, clock = {
   const { runtime, bookmarks, alarms } = api;
   const extensionVersion = runtime.getManifest().version;
   const reloads = new Set();
+  let installation = 'unknown';
   let managed;
   let inFlight = 0;
   const browser = side === 'chrome' ? 'Chrome' : 'Zen';
@@ -77,8 +93,9 @@ export function startBridge(api, clock = {
   let dirty = false;
 
   const paired = c => !!c && c === connection && c.paired && !c.invalid;
+  const installationInfo = () => side === 'zen' ? { installation: connection?.installation ?? installation } : {};
   const popupState = () => ({
-    side, phase, detail, extensionVersion, managed, paired: paired(connection),
+    side, phase, detail, extensionVersion, managed, ...installationInfo(), paired: paired(connection),
     busy: !!connection?.jobs || importing, reloading: !!connection?.reloading,
     notice: notice?.message || '', tone: notice?.tone || 'muted',
     pending: !!pending, instance: connection?.instance?.slice(0, 8) || ''
@@ -168,6 +185,17 @@ export function startBridge(api, clock = {
     c.handshake = clock.setTimeout(() => disconnect(c, failure), 12_000);
   }
 
+  async function identify(c) {
+    if (side === 'zen' && installation === 'unknown') {
+      const type = await zenInstallation(api, clock);
+      if (connection !== c) return;
+      // A concurrent onInstalled event may have identified a temporary copy.
+      if (installation === 'unknown') installation = type;
+    }
+    const marker = installation !== 'normal' && await managedFolder(runtime, side, clock, fetchResource);
+    if (connection === c) managed = marker;
+  }
+
   async function connect() {
     if (connection) return;
     clock.clearTimeout(retry);
@@ -179,15 +207,13 @@ export function startBridge(api, clock = {
     waitFor(c, `正在读取 ${browser} 的扩展存储…` + reminder, failure);
     inform();
     try {
-      const marker = managedFolder(runtime, side, clock, fetchResource).then(value => {
-        if (connection === c) managed = value;
-      });
+      const identification = identify(c);
       const instance = await instanceID(c);
       if (connection !== c) return;
       cachedID = instance;
       failure = '无法读取书签目录。' + unlock;
       waitFor(c, `正在读取 ${browser} 的书签目录…` + reminder, failure);
-      const [roots] = await Promise.all([discoverRoots(bookmarks, side), marker]);
+      const [roots] = await Promise.all([discoverRoots(bookmarks, side), identification]);
       if (connection !== c) return;
       // The native host also has a deadline for hello. Open it only once
       // the browser has supplied everything needed for the first frame.
@@ -195,8 +221,10 @@ export function startBridge(api, clock = {
       c.port = runtime.connectNative(HOST);
       c.port.onDisconnect.addListener(() => onDisconnect(c));
       c.port.onMessage.addListener(message => receive(c, message));
-      Object.assign(c, { instance, roots });
-      if (post(c, { type: 'hello', side, instance, roots, extensionVersion, managed }) &&
+      // Pin the type sent in hello. A later temporary-install hint is for
+      // the next connection, without changing this popup or interrupting work.
+      Object.assign(c, { instance, roots, installation });
+      if (post(c, { type: 'hello', side, instance, roots, extensionVersion, managed, ...installationInfo() }) &&
           connection === c && phase === 'linking') {
         waitFor(c, '正在连接本机双栖…', '本机双栖未响应，正在自动重连。');
       }
@@ -280,6 +308,7 @@ export function startBridge(api, clock = {
     // Keep declined requests consumed across re-pairing and reconnects, too.
     if (reloads.size >= 1024) return refuse('本次扩展运行期间的重载请求过多。');
     reloads.add(key);
+    if (c.installation === 'normal') return refuse('请在 Zen 的附加组件管理器中检查更新。');
     if (!paired(c) || !managed) return refuse('请在双栖中核对扩展的加载目录和配对状态。');
     if (!isVersion(fromVersion) || fromVersion !== extensionVersion ||
         !isVersion(targetVersion) || targetVersion === extensionVersion) {
@@ -418,7 +447,14 @@ export function startBridge(api, clock = {
   bookmarks.onImportBegan?.addListener(() => { importing = true; });
   bookmarks.onImportEnded?.addListener(() => { importing = false; changed(); });
   runtime.onStartup.addListener(connect);
-  runtime.onInstalled.addListener(connect);
+  runtime.onInstalled.addListener(details => {
+    // This event does not fire on every startup. Never infer a normal
+    // installation from temporary=false or persist this hint across upgrades.
+    if (side === 'zen' && installation === 'unknown' && details?.temporary === true) {
+      installation = 'development';
+    }
+    connect();
+  });
   alarms.onAlarm.addListener(alarm => { if (alarm.name === ALARM) connect(); });
   // Timers provide a short retry while alive. A browser alarm also wakes a
   // suspended service worker. Don't recreate the alarm on every wakeup.

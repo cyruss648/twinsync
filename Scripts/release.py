@@ -32,6 +32,9 @@ ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("extension_versions", ROOT / "Scripts/extension_versions.py")
 extensions = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(extensions)
+spec = importlib.util.spec_from_file_location("zen_package", ROOT / "Scripts/zen_package.py")
+zen = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(zen)
 
 REPO = "cyruss648/twinsync"
 WEB = f"https://github.com/{REPO}/releases"
@@ -64,7 +67,7 @@ def require(ok, message):
 def check_extensions(operation, *args, **kwargs):
     try:
         return operation(*args, **kwargs)
-    except extensions.ExtensionError as error:
+    except (extensions.ExtensionError, zen.ext.ExtensionError, zen.PackageError) as error:
         raise ReleaseError(str(error)) from None
 
 
@@ -116,8 +119,16 @@ class Release:
         return f"TwinSync-{self.version}-macOS.zip"
 
     @property
+    def xpi(self):
+        # Releases through 1.1.1 shipped four assets. Their historical file
+        # sets must remain verifiable even after the first signed Zen package.
+        if version_tuple(self.version) < (1, 2, 0):
+            return None
+        return zen.name(self.extensions.current("zen"))
+
+    @property
     def names(self):
-        return (self.archive, *TYPES)
+        return (self.archive, *TYPES) + ((self.xpi, zen.FEED_NAME) if self.xpi else ())
 
     def url(self, name):
         return f"{WEB}/download/{self.tag}/{name}"
@@ -164,7 +175,7 @@ def changelog(text, version, build):
     public = "\n".join(changes)
     require(len(public.encode()) <= 24000 and not re.search(
         r"/Users/|/private/|/var/folders/|file://|-----BEGIN |github_pat_|gh[pousr]_[A-Za-z0-9]{20,}"
-        r"|(?:SPARKLE_PRIVATE_KEY|MACOS_SIGNING_\w+)\s*=|<!--|[\x00-\x08\x0b-\x1f]", public, re.I),
+        r"|(?:SPARKLE_PRIVATE_KEY|MACOS_SIGNING_\w+|AMO_JWT_\w+)\s*=|<!--|[\x00-\x08\x0b-\x1f]", public, re.I),
         "发行说明过长，或可能包含本机路径、凭据、隐藏内容。请人工检查。")
     return sections[0][2], changes, sections[1][:2] if len(sections) > 1 else None
 
@@ -183,7 +194,10 @@ def metadata(tag, root=ROOT, *, revision=None):
     # Read historical files from that exact tag's Git tree, not the working tree.
     legacy = version if revision is not None and version in extensions.LEGACY else None
     index = check_extensions(extensions.from_source, lambda name: source("Extensions/" + name), legacy=legacy)
-    return Release(version, build, date, changes, info["SUPublicEDKey"], fingerprint, index, previous)
+    release = Release(version, build, date, changes, info["SUPublicEDKey"], fingerprint, index, previous)
+    if release.xpi:
+        check_extensions(zen.validate_manifest, source("Extensions/zen/manifest.json"), index.current("zen"))
+    return release
 
 
 def run(args, *, data=None, cwd=None, message="本地发行工具运行失败。"):
@@ -280,6 +294,11 @@ def check_app(app, release, commit, *, previous=False):
                         (b"/Users/", b"/var/folders/", b"/private/tmp/", b"Intermediates.noindex/")),
                 "发布程序中包含构建路径，请先清除调试映射。")
     check_extensions(extensions.check_bundle, contents / "Resources/Extensions", release.extensions)
+    xpi = contents / "Resources" / zen.BUNDLED
+    if release.xpi:
+        check_extensions(zen.verify, read(xpi), release.extensions)
+    else:
+        require(not xpi.exists() and not xpi.is_symlink(), "旧版应用内出现未登记的 XPI。")
     for binary in (contents / "MacOS/TwinSync", bridge, framework / "Sparkle"):
         arches = run(["/usr/bin/lipo", "-archs", binary], message="无法读取二进制架构。").decode().split()
         require(set(arches) == {"arm64", "x86_64"}, "主程序、桥接程序及 Sparkle 都必须支持两个架构。")
@@ -401,6 +420,11 @@ def verify_feed(release, archive, feed):
 
 def release_notes(release, checksum):
     changes = "\n".join("- " + line for line in release.changes)
+    zen_note = ""
+    if release.xpi:
+        zen_note = (f"- Zen 用户可在双栖「浏览器连接」中定位签名扩展，或下载 "
+                    f"[{release.xpi}]({release.url(release.xpi)})。在 Zen 的 about:addons 齿轮菜单中从文件安装。"
+                    "重启后仍会加载，请保持附加组件自动更新开启。\n")
     return f"""## {release.title}
 
 {changes}
@@ -410,7 +434,7 @@ def release_notes(release, checksum):
 - [下载 {release.archive}]({release.url(release.archive)})。同一个安装包适用于 Apple 芯片和 Intel Mac，系统要求 macOS 14 或更高版本。
 - 下载后用 shasum -a 256 核对 ZIP。解压后将 TwinSync.app 放入「应用程序」。
 - 本版使用项目自签名证书，未经过 Apple 公证。macOS 可能阻止首次打开。请先核对来源与校验值，再按系统提示决定是否允许打开。无需关闭系统安全功能。
-- 检查更新时，双栖会向 GitHub 请求带签名的更新目录。下载更新还会请求安装包。请勿在公开问题中附上书签原件、密码 CSV、个人备份或钥匙串内容。
+{zen_note}- 检查更新时，双栖会向 GitHub 请求带签名的更新目录。下载更新还会请求安装包。请勿在公开问题中附上书签原件、密码 CSV、个人备份或钥匙串内容。
 
 ZIP SHA-256
 
@@ -443,7 +467,13 @@ def verify_files(out, release, commit, *, previous=False):
     check_archive(path)
     with tempfile.TemporaryDirectory(prefix="twinsync-check-") as tmp:
         run(["/usr/bin/ditto", "-x", "-k", path, tmp], message="无法重新展开安装包。")
-        check_app(Path(tmp).resolve() / APP, release, commit, previous=previous)
+        app = Path(tmp).resolve() / APP
+        check_app(app, release, commit, previous=previous)
+        if release.xpi:
+            signed = read(app / "Contents/Resources" / zen.BUNDLED)
+            require(signed == files[release.xpi], "公开 XPI 与签名应用内的 Zen 扩展不同。")
+            require(files[zen.FEED_NAME] == zen.update_manifest(release.tag, release.extensions.current("zen"), signed),
+                    "Zen 更新目录的版本、ID、下载地址、兼容性或 SHA-256 不符。")
     return files
 
 
@@ -472,6 +502,10 @@ def prepare(app, out, release):
         feed.write_bytes(feed_xml(release, len(data), signature))
         sign(tool, feed, secret)
         (stage / "RELEASE_NOTES.md").write_bytes(release_notes(release, digest(data)))
+        if release.xpi:
+            signed = read(app / "Contents/Resources" / zen.BUNDLED)
+            (stage / release.xpi).write_bytes(signed)
+            (stage / zen.FEED_NAME).write_bytes(zen.update_manifest(release.tag, release.extensions.current("zen"), signed))
         (stage / "SHA256SUMS").write_bytes(checksums({p.name: p.read_bytes() for p in stage.iterdir()}))
         verify_files(stage, release, commit)
         require(commit_of("HEAD") == commit, "打包期间源码提交已变化，未输出发行文件。")
@@ -602,7 +636,9 @@ class Publisher:
             url, data, mime = API + route, json.dumps(obj).encode(), "application/json"
         else:
             url = UPLOAD + route + "?" + urllib.parse.urlencode({"name": asset})
-            data, mime = self.files[asset], TYPES.get(asset, "application/zip")
+            mime = {**TYPES, zen.FEED_NAME: "application/json",
+                    self.release.xpi: "application/x-xpinstall"}.get(asset, "application/zip")
+            data = self.files[asset]
         try:
             return json_response(fetch(url, token=self.token, method=method, payload=data, mime=mime))
         except RequestError as error:
@@ -730,7 +766,7 @@ def verify_public(release, commit, expected=None, *, previous=None):
             if data == reference or (expected is None and reference is None):
                 return data
             problem = (f"{label} 与本次发行内容不一致。" if expected is not None else
-                       "指定版本 appcast.xml 与 latest 更新目录不一致。")
+                       f"{label} 与 latest 更新目录不一致。")
         if expected is not None and attempt < len(delays):
             print(f"{problem} {delays[attempt]} 秒后重试公网读取（第 {attempt + 1}/{len(delays)} 次）。",
                   file=sys.stderr)
@@ -742,10 +778,13 @@ def verify_public(release, commit, expected=None, *, previous=None):
         files = {}
         # Compare a complete set from one pass. Check the stable, anonymous
         # latest feed first so a stale redirect never triggers a ZIP download.
-        latest = read_public("latest/appcast.xml", FEED, MIB,
-                             expected["appcast.xml"] if expected is not None else None)
-        for name in ("appcast.xml", "SHA256SUMS", "RELEASE_NOTES.md", release.archive):
-            reference = expected[name] if expected is not None else (latest if name == "appcast.xml" else None)
+        feeds = {"appcast.xml": FEED}
+        if release.xpi:
+            feeds[zen.FEED_NAME] = zen.FEED
+        latest = {name: read_public(f"latest/{name}", url, MIB, expected[name] if expected is not None else None)
+                  for name, url in feeds.items()}
+        for name in (*release.names[1:], release.archive):
+            reference = expected[name] if expected is not None else latest.get(name)
             files[name] = read_public(f"指定版本 {name}", release.url(name),
                                       256 * MIB if name == release.archive else MIB, reference)
         return files
@@ -759,7 +798,10 @@ def verify_public(release, commit, expected=None, *, previous=None):
             for name, data in files.items():
                 (Path(tmp) / name).write_bytes(data)
             verify_files(Path(tmp), release, commit, previous=previous is not None)
-    print(f"已核验 {release.tag} 的四个公开文件及 latest 更新目录。")
+    if release.xpi:
+        print(f"已核验 {release.tag} 的六个公开文件及 Sparkle 和 Zen 两个 latest 更新目录。")
+    else:
+        print(f"已核验 {release.tag} 的四个公开文件及 latest 更新目录。")
     print(f"{WEB}/tag/{release.tag}")
     return files
 

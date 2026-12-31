@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "双栖 TwinSync",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "通过本机双栖应用同步 Chrome 与 Zen 书签，按需打开当前网站的共享密码库。",
   "browser_specific_settings": {
     "gecko": {
       "id": "twinsync@local.invalid",
       "strict_min_version": "153.0",
+      "update_url": "https://github.com/cyruss648/twinsync/releases/latest/download/zen-updates.json",
       "data_collection_permissions": { "required": ["bookmarksInfo", "authenticationInfo"] }
     }
   },

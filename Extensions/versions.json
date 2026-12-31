@@ -41,6 +41,20 @@
       "popup.css": "0d77a6c442017925fb1035c89f4fdae52063c71b8e06d91eebecdeb1da1cc8c6",
       "popup.html": "b47a30fea93686e386f134ff7e61fef075393c02f54db5eed41d60bf897c4f0d",
       "popup.js": "f57fe9a300638a03c3b8bb35f2e2e5dded53fccc20dc919f8f63dc335df5873c"
+    },
+    "1.0.4": {
+      "background.js": "a6d3585105980490b8785491adea311e225b9c8c755dbdecc3687e7661e9fd3e",
+      "bookmarks.js": "46c990ad2a967d611658e029d11a9b28cc7424d8dab1881b2f262bdc94aa6a01",
+      "bridge.js": "484727bc6dfd3acd3429257aee066aee25d7debb9278dccff196dcb2eb842712",
+      "fill.js": "9916bab706813f045abe67e83a7ddd8215ece9b01d196e77b23a099f5cbaf18b",
+      "icon128.png": "d1d9e810a016c7f6fe794c0816191c3e5e5fbfba2e24b43ec3202f705eacf1f8",
+      "icon16.png": "9fc396a859aab0e3322c906d8f6e4e6f37246932ac4edcd4f4cd2f6434b0bbb0",
+      "icon32.png": "2034e0efeeae3226ed9ef4b564b6349cb6bbe565a7c56ca115e61bc0f46e9858",
+      "icon48.png": "5b3d921db1c978336223beb1c4fdc2a681acb6ba46cff02a51fc1ee6204957b2",
+      "manifest.json": "3d2ce694c0f2d609bf6d5946cd83b0452ddf73fe78e701aec585892468b9fa7e",
+      "popup.css": "60f538aa289899cc686e28ee627b2b999f3da5fd844bd7ed8bc0c0018af1e949",
+      "popup.html": "b47a30fea93686e386f134ff7e61fef075393c02f54db5eed41d60bf897c4f0d",
+      "popup.js": "ba91008426e74fa30f599b1c438427b8b68e3708e4968bfe0b49da4f49e073f4"
     }
   },
   "zen": {
@@ -85,6 +99,20 @@
       "popup.css": "0d77a6c442017925fb1035c89f4fdae52063c71b8e06d91eebecdeb1da1cc8c6",
       "popup.html": "b47a30fea93686e386f134ff7e61fef075393c02f54db5eed41d60bf897c4f0d",
       "popup.js": "f57fe9a300638a03c3b8bb35f2e2e5dded53fccc20dc919f8f63dc335df5873c"
+    },
+    "1.0.4": {
+      "background.js": "a6d3585105980490b8785491adea311e225b9c8c755dbdecc3687e7661e9fd3e",
+      "bookmarks.js": "46c990ad2a967d611658e029d11a9b28cc7424d8dab1881b2f262bdc94aa6a01",
+      "bridge.js": "484727bc6dfd3acd3429257aee066aee25d7debb9278dccff196dcb2eb842712",
+      "fill.js": "9916bab706813f045abe67e83a7ddd8215ece9b01d196e77b23a099f5cbaf18b",
+      "icon128.png": "d1d9e810a016c7f6fe794c0816191c3e5e5fbfba2e24b43ec3202f705eacf1f8",
+      "icon16.png": "9fc396a859aab0e3322c906d8f6e4e6f37246932ac4edcd4f4cd2f6434b0bbb0",
+      "icon32.png": "2034e0efeeae3226ed9ef4b564b6349cb6bbe565a7c56ca115e61bc0f46e9858",
+      "icon48.png": "5b3d921db1c978336223beb1c4fdc2a681acb6ba46cff02a51fc1ee6204957b2",
+      "manifest.json": "f5b7990673f2c16a728c540eadb8e19a80b586679924b961d74e6431bb9980a5",
+      "popup.css": "60f538aa289899cc686e28ee627b2b999f3da5fd844bd7ed8bc0c0018af1e949",
+      "popup.html": "b47a30fea93686e386f134ff7e61fef075393c02f54db5eed41d60bf897c4f0d",
+      "popup.js": "ba91008426e74fa30f599b1c438427b8b68e3708e4968bfe0b49da4f49e073f4"
     }
   }
 }

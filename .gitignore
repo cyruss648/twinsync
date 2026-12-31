@@ -9,6 +9,7 @@ __pycache__/
 *.pyc
 *.app/
 *.zip
+*.xpi
 *.dmg
 *.log
 *.csv

@@ -35,16 +35,44 @@ Select **体验示例** on the empty bookmark screen to try an in-memory library
 
 Unlock **密码库**, search for the account and click its eye icon. Authenticate on your Mac to display one saved password for up to 15 seconds. Moving focus away or clicking **隐藏** hides it sooner. If an import groups multiple passwords under a single website and username, use **查看此行密码** in **冲突** to check one candidate at a time. Pick at most one per account. CSV order does not establish recency. Unresolved rows may be left unchecked while other accounts are imported.
 
+<details>
+<summary>See the password and import controls with sample accounts</summary>
+
+<img src="Docs/Images/vault-actions.png" alt="Use the eye icon in the actions column to authenticate and view one entry" width="816">
+<img src="Docs/Images/import-conflicts.png" alt="Preview a conflicting password before selecting the corresponding row" width="634">
+</details>
+
+### One-time move from Chrome through TwinSync to Zen
+
+Use files for a one-way transfer. You can skip both extensions. If your library already has bookmarks, **核对书签** can send library-only items back to Chrome.
+
+1. Export bookmark HTML and password CSV from the intended Chrome profile. Preview each file in TwinSync with Chrome as the source. For each conflicting login, choose at most one verified Chrome row. Accepting a replacement changes the copy in TwinSync. Skip it if unsure.
+2. Select only records you reviewed. A Chrome filter may include earlier imports, and selecting a folder includes its hidden children. Before **each** export to Zen, back up the target profile’s current full HTML and CSV. After importing bookmarks, refresh both backups before transferring passwords.
+3. Start with items missing in Zen. To include existing logins whose passwords differ, explicitly choose them under **密码不同**. Check Zen’s import report and `about:logins` for old values it kept. Items absent from the files stay in Zen. See the [migration guide](Docs/浏览器导入与导出.md).
+
 ### Optional extensions
 
 Choose **登记本机连接** for each browser under **浏览器连接**. The copy icon next to the browser page address copies the URL for the address bar.
 
-**Moving from an earlier version?** If the browser loads the extension from a numbered folder or from inside the app, select **切换到固定目录** for instructions and load the extension once from the fixed location below. TwinSync keeps the old folders. Future updates use the same location under `~/Library/Application Support/TwinSync Extensions/current/`.
+#### Chrome 134+
 
-- **Chrome 134+** Click **定位扩展文件夹** in TwinSync. At `chrome://extensions/`, enable developer mode, click “Load unpacked” and select the entire `current/chrome` folder. When switching from an older release, select the new folder without removing the old extension first. Keep developer mode on. [Chrome disables unpacked extensions when you turn it off](https://groups.google.com/a/chromium.org/g/chromium-extensions/c/cTdMVtxxooY).
-- **Zen (Gecko 153+)** Click **定位 manifest.json** in TwinSync. At `about:debugging#/runtime/this-firefox`, select `current/zen/manifest.json` as a [temporary add-on](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/). Load it again after restarting Zen.
+Click **定位扩展文件夹** in TwinSync. At `chrome://extensions/`, enable developer mode, click “Load unpacked” and select the entire `~/Library/Application Support/TwinSync Extensions/current/chrome` folder. Keep developer mode on. [Chrome disables unpacked extensions when you turn it off](https://groups.google.com/a/chromium.org/g/chromium-extensions/c/cTdMVtxxooY).
 
-**Finder didn’t appear?** Click **复制加载路径** on the browser’s card or copy the full path shown there. If the browser is already paired, click **查看安装步骤** to show these options. In the browser’s file picker, press `⇧⌘G`, paste the path, press Return and confirm the selection.
+Already using this folder? Keep your installation. If Chrome loads the extension from a numbered folder or inside the app, select **切换到固定目录** and load the new folder once without removing the old extension first. TwinSync keeps the old folders. Load the files directly from the fixed location so Chrome can pick up future updates.
+
+#### Zen on Gecko 153+
+
+**A signed installation survives browser restarts.** These steps apply to releases with a Mozilla-signed XPI, starting with the 1.2.0 release format. Check [GitHub Releases](https://github.com/cyruss648/twinsync/releases) for available versions and files. Mozilla signs the add-on through its unlisted channel. TwinSync distributes it through GitHub. Users do not need a developer account.
+
+1. Select **在 Zen 中安装…** in TwinSync. Check the target profile and confirm the permissions in Zen. You can keep the existing pairing when moving from a temporary add-on. If you have only loaded a temporary add-on and see **待配对**, save your work and restart Zen to install the signed version without pairing the temporary copy. Opening the file still requires confirmation in Zen.
+2. If no prompt appears, choose **定位 XPI 文件** or **复制 XPI 路径**. Open `about:addons` in Zen, click the gear and choose [Install Add-on From File](https://extensionworkshop.com/documentation/publish/install-self-distributed/). Select the bundled `TwinSync-Zen.xpi` or the matching `TwinSync-Zen-<extension-version>.xpi` from the release.
+3. Pair as described below and check that **安装方式** shows **浏览器安装**. If you still see **临时加载**, quit Zen completely and reopen the same profile. Check that the add-on is enabled, reconnects and reports its running version. For an installed add-on that is offline, try **重新连接** in the pop-up first.
+
+TwinSync 1.1.x and developer builds without an XPI can load `current/zen/manifest.json` via “Load Temporary Add-on” at `about:debugging#/runtime/this-firefox`. A [temporary add-on](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/) disappears on restart. Replacing local files alone cannot convert it to a signed installation.
+
+#### Finding files and pairing a profile
+
+**Finder didn’t appear?** Click **复制加载路径** or **复制 XPI 路径** on the browser’s card, or copy the full path shown there. If the browser is already paired, click **查看安装步骤** to show the instructions. In the browser’s file picker, press `⇧⌘G`, paste the path, press Return and confirm the selection.
 
 Match the profile codes in the extension pop-up and TwinSync. On first use, or if the code changed during migration, verify the intended browser profile and choose **选择并配对**. Select the toolbar, other bookmarks or both, then confirm and click **保存配对**. If the existing pairing is still valid, go straight to **核对书签**.
 
@@ -56,26 +84,32 @@ For a first comparison without a baseline, **仅向 Zen 补齐** adds missing bo
 
 ### Extension updates and rollback
 
-TwinSync 1.1.1 (build 4) includes version 1.0.3 of each extension. The app and extensions have separate version numbers. Under **浏览器连接**, compare the version running in the browser (**浏览器运行**), the files in the fixed folder (**固定目录**) and the version bundled with the app (**随应用提供**). **Check the running version after an update.**
+The app and extensions have separate version numbers. The 1.2.0 source tree uses version 1.0.4 for both extensions. **Check the running version under 浏览器运行 after pairing.** If you see **待配对**, compare the profile codes first. TwinSync waits for pairing before trusting the reported version or installation type.
+
+**Zen manages the signed extension.** Keep automatic updates enabled in the add-on’s details at `about:addons`. Zen checks `zen-updates.json` on GitHub on its own schedule and verifies applicable newer packages. You can also use the gear menu to check for updates. The Mac app and the extension may update at different times. If **随附 XPI** is newer, choose **在 Zen 中更新…**. Keep the browser’s version if it is ahead. See [Mozilla’s update guide](https://extensionworkshop.com/documentation/manage/updating-your-extension/).
+
+**历史版本** opens the GitHub release history. TwinSync’s folder backups, reload requests and rollbacks apply to Chrome and temporary Zen files only. They leave the signed Zen installation untouched.
+
+**Chrome uses the fixed folder.** Under **浏览器连接**, compare **浏览器运行**, **固定目录** and the bundled version, **随应用提供**. Click the folder icon beside **固定目录** to reveal the files in Finder.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="Docs/Images/connections-dark.png">
-  <img alt="Sample profiles showing Chrome on 1.0.3 and a legacy Zen extension with no reported version" src="Docs/Images/connections.png" width="100%">
+  <img alt="TwinSync 1.1.0 sample profiles showing Chrome on 1.0.3 and a legacy Zen extension with no reported version" src="Docs/Images/connections.png" width="100%">
 </picture>
 
-In these sample profiles, Chrome has confirmed the new version and Zen still needs a one-time switch. Click the folder icon beside **固定目录** to reveal the correct item in Finder. Load it directly. A separate copy will miss future updates.
+*TwinSync 1.1.0 example with synthetic profiles. Chrome reports 1.0.3. This older Zen card shows the temporary workflow and predates the signed XPI controls.*
 
-**随应用更新** is on by default for registered browsers. TwinSync checks the local app bundle at startup, when a paired extension reconnects and every 30 minutes while the app runs. Extension updates need no separate network request. To update manually, use **检查更新**, then **准备扩展** for a first installation or **更新扩展** for an upgrade.
+**随应用更新** is on by default for Chrome. After registration, TwinSync checks the local app bundle at startup, when a paired extension reconnects and every 30 minutes while the app runs. Chrome extension updates need no separate network request. To update manually, use **检查更新**, then **准备扩展** for a first installation or **更新扩展** for an upgrade.
 
 After an update, TwinSync can ask a paired extension running from the fixed folder to reload while idle. If the old version is still running, finish any pending tasks and choose **请求重载** when available. You may need to reload the extension in the browser.
 
-When preparing the fixed folder for the first time, TwinSync saves verified earlier versions from numbered folders as backups. **备份当前版** saves the files in the fixed folder. **回滚** restores the chosen extension version and pauses automatic updates for that browser. Bookmarks, passwords and pairings stay unchanged. See [extension folders and backups](Docs/设计与恢复.md#扩展目录与旧版本).
+When preparing the fixed folder for the first time, TwinSync saves verified earlier versions from numbered folders as backups. It also backs up the current version before updating. **备份当前版** saves the files in the fixed folder. **回滚** restores the chosen extension version and pauses automatic updates for that folder. Bookmarks, passwords and pairings stay unchanged. See [extension folders and backups](Docs/设计与恢复.md#扩展目录与旧版本).
 
 ### Updates and development
 
 **软件更新** (`⌘,`) checks GitHub Releases every 30 minutes by default. Automatic downloading and idle restart are opt-in. Sparkle validates the signed feed and archive. Bookmarks, credentials and backups stay off the update service.
 
-Use a Mac with full Xcode and a Swift 6 toolchain, Node.js 22+ and Python 3.9+. The local build uses ad hoc signing. The output must be a new path.
+Use a Mac with full Xcode and a Swift 6 toolchain, Node.js 22+ and Python 3.9+. The default local build uses ad hoc signing and omits the signed XPI. To include a Mozilla-signed XPI matching this source, set `TWIN_ZEN_XPI` to its path before building. Verification requires OpenSSL 3 or newer. The output must be a new path.
 
 ~~~bash
 git clone https://github.com/cyruss648/twinsync.git

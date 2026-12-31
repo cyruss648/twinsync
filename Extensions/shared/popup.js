@@ -13,12 +13,23 @@ let sequence = 0;
 
 function draw(state) {
   latestState = state;
-  item('browser').textContent = state.side === 'zen' ? 'Zen' : 'Chrome';
+  const zen = state.side === 'zen' || (!state.side && api.runtime.id === 'twinsync@local.invalid');
+  item('browser').textContent = zen ? 'Zen' : 'Chrome';
   item('instance').textContent = state.instance || '';
-  const folder = state.managed === true ? '固定目录 · 双栖托管' :
-    state.managed === false ? '未检测到托管标记，请在双栖中核对并迁往固定目录。' : '尚未确认加载目录';
-  item('extension').textContent = `扩展 ${state.extensionVersion || version} · ${folder}`;
+  let source;
+  if (!zen) {
+    source = state.managed === true ? '固定目录 · 双栖托管' :
+      state.managed === false ? '未检测到托管标记，请在双栖中核对并迁往固定目录。' : '尚未确认加载目录';
+  } else if (state.installation === 'normal') {
+    source = '已正常安装 · 更新由浏览器管理';
+  } else if (state.installation === 'development') {
+    source = (state.managed ? '固定目录 · ' : '') + '临时加载，重启 Zen 后需重新载入。';
+  } else {
+    source = '安装方式未确认，请在 Zen 的附加组件管理器中核对。';
+  }
+  item('extension').textContent = `扩展 ${state.extensionVersion || version} · ${source}`;
   item('extension').dataset.managed = String(state.managed);
+  item('extension').dataset.installation = state.installation || '';
   item('state').dataset.phase = state.phase;
   item('state').textContent = phases[state.phase] || '未连接';
   const text = state.reloading ? '已请求重载扩展，正在等待浏览器。' :

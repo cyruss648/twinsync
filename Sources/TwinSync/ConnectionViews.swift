@@ -28,6 +28,7 @@ struct ConnectPage: View {
             }.padding(.horizontal, 28).padding(.bottom, 25)
         }.disabled(model.busy)
             .onAppear {
+                guard !model.demo else { return }
                 model.updateRegistration()
                 model.startServerIfNeeded()
                 model.extensions.request(Set(Side.allCases))
@@ -47,8 +48,11 @@ private struct ConnectionCard: View {
     @Binding var copied: CopyReceipt?
     @State private var location: Location?
     @State private var instructionsVisible = false
+    @State private var zenInstructions = false
+    @State private var debugging = false
     private struct Location {
         let url: URL
+        let installer: Bool
         let message: String
         let warning: Bool
     }
@@ -65,26 +69,32 @@ private struct ConnectionCard: View {
         return ok
     }
 
-    private func locate(_ action: FileAction) {
+    private func locate(_ action: FileAction, package: ZenInstaller? = nil) {
         guard !model.demo, model.canPresent else { return }
-        instructionsVisible = true
+        if package != nil { zenInstructions = true }
+        else { instructionsVisible = true }
         copied = nil
         location = nil
-        model.extensions.perform(.locate, side: side) { url in
+        let name = package == nil ? targetName : "TwinSync-Zen.xpi"
+        let operation = package.map(BrowserExtensions.Action.locateInstaller) ?? .locate
+        manager.perform(operation, side: side) { url in
+            func report(_ message: String, warning: Bool = false) {
+                location = Location(url: url, installer: package != nil, message: message, warning: warning)
+            }
             switch action {
             case .copy:
                 let ok = copyText(url.path)
-                location = Location(url: url, message: ok ? "加载路径" : "未能复制，请选中下方路径手动复制", warning: !ok)
+                report(ok ? (package == nil ? "加载路径" : "XPI 文件路径") : "未能复制，请选中下方路径手动复制", warning: !ok)
             case .reveal:
                 let parent = url.deletingLastPathComponent()
                 let workspace = NSWorkspace.shared
-                // Ask Finder for a window at the parent. Never open the JSON in an editor.
+                // Reveal the resource without launching a file or installing an add-on.
                 if workspace.selectFile(url.path, inFileViewerRootedAtPath: parent.path) {
-                    location = Location(url: url, message: "已请求访达选中 \(targetName)", warning: false)
+                    report("已请求访达选中 \(name)")
                 } else if workspace.open(parent) {
-                    location = Location(url: url, message: "已请求打开所在目录，请选择 \(targetName)", warning: false)
+                    report("已请求打开所在目录，请选择 \(name)")
                 } else {
-                    location = Location(url: url, message: "无法打开访达，请使用「复制加载路径」", warning: true)
+                    report("无法打开访达，请复制下方路径。", warning: true)
                 }
             }
         }
@@ -111,20 +121,64 @@ private struct ConnectionCard: View {
                 Button(side == .chrome ? "定位扩展文件夹" : "定位 manifest.json") { locate(.reveal) }
                     .buttonStyle(.smallAction).help("在访达中显示 \(targetName)，不更改剪贴板。")
             }
-            if let location, manager[side].problem == nil {
-                let didCopy = copied?.text == location.url.path
-                DividerLine()
-                Label(didCopy ? "已复制 \(targetName)的路径" : location.message,
-                      systemImage: didCopy ? "checkmark.circle" : location.warning ? "exclamationmark.circle" : "folder")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(location.warning ? Color.ember : Color.ocean)
-                Text(verbatim: location.url.path).font(.system(size: 12, design: .monospaced))
-                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                Text(didCopy ?
-                     "在浏览器的文件选择窗口按 ⇧⌘G，粘贴并回车。加载后请保留此目录。" :
-                     "复制上方路径后，在浏览器的文件选择窗口按 ⇧⌘G，粘贴并回车。加载后请保留此目录。").note()
-            }
+            if let location, !location.installer, manager[side].problem == nil { receipt(location) }
         }.padding(12).background(Color.soft, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func receipt(_ location: Location) -> some View {
+        let didCopy = copied?.text == location.url.path
+        let name = location.installer ? "XPI 文件" : targetName
+        let hint = location.installer ? "选择文件后，请在 Zen 中确认安装权限。" : "加载后请保留此目录。"
+        return VStack(alignment: .leading, spacing: 7) {
+            DividerLine()
+            Label(didCopy ? "已复制 \(name)的路径" : location.message,
+                  systemImage: didCopy ? "checkmark.circle" : location.warning ? "exclamationmark.circle" : "folder")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(location.warning ? Color.ember : Color.ocean)
+            Text(verbatim: location.url.path).font(.system(size: 12, design: .monospaced))
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if !location.installer || (manager.zenStatus != .awaitingPairing && manager.zenStatus != .newer) {
+                Text((didCopy ? "" : "复制上方路径后，") + "在浏览器的文件选择窗口按 ⇧⌘G，粘贴并回车。" + hint).note()
+            }
+        }
+    }
+
+    private var usesDirectory: Bool {
+        side == .chrome || (manager.zenPackage == .absent && manager.zenStatus != .awaitingPairing &&
+                            manager.zenStatus != .installed)
+    }
+
+    @ViewBuilder private func extensionSection(ready: Bool, linked: BrowserSession?, waiting: Bool) -> some View {
+        let directory = ExtensionControls(manager: manager, side: side, registered: ready, session: linked,
+                                          instructionsVisible: $instructionsVisible, reveal: { locate(.reveal) })
+        if usesDirectory {
+            directory
+            if (linked == nil && !waiting) || instructionsVisible { installation.disabled(waiting) }
+        } else if manager.zenPackage == .checking {
+            Text("正在检查随附的 Zen 安装包…").note()
+        } else {
+            ZenInstallation(package: manager.zenPackage, status: manager.zenStatus, build: linked?.build, registered: ready,
+                            instructionsVisible: $zenInstructions, addressCopied: copied?.text == "about:addons",
+                            copyAddress: {
+                                if !copyText("about:addons") { model.error = "未能复制，请在 Zen 地址栏输入 about:addons。" }
+                            }, copy: { locate(.copy, package: $0) }, reveal: { locate(.reveal, package: $0) },
+                            open: { manager.perform(.openInstaller($0), side: .zen) })
+                .disabled(waiting || manager.working != nil)
+            if let location, location.installer, location.url == manager.zenPackage.installer?.url {
+                receipt(location)
+            }
+            if linked?.build.installation != .normal && manager.zenStatus != .awaitingPairing {
+                DisclosureGroup(isExpanded: $debugging) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("下方仅管理临时加载的文件。备份和回滚只作用于固定目录，不会更改 Zen 安装的 XPI。").note()
+                        directory
+                        installation.disabled(waiting)
+                    }.padding(.top, 9)
+                } label: {
+                    Text("临时调试与目录备份").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Color.quiet)
+                }
+            }
+        }
     }
 
     var body: some View {
@@ -163,8 +217,13 @@ private struct ConnectionCard: View {
                     Button("登记本机连接") { model.toggleRegistration(side) }.buttonStyle(.secondaryAction)
                 } else {
                     Menu {
-                        Button("打开扩展所在位置") { locate(.reveal) }
-                        Button("复制加载路径") { locate(.copy) }
+                        if side == .zen, let package = manager.zenPackage.installer {
+                            Button("在访达中显示 XPI") { locate(.reveal, package: package) }
+                            Button("复制 XPI 路径") { locate(.copy, package: package) }
+                        } else if usesDirectory {
+                            Button("打开扩展所在位置") { locate(.reveal) }
+                            Button("复制加载路径") { locate(.copy) }
+                        }
                         if model.state.links[side] != nil {
                             Button("解除配对", role: .destructive) {
                                 model.confirmation = Confirmation(title: "解除 \(side.title) 配对？", message: "浏览器和资料库的原件会保留。下次连接从只补缺的首次合并开始。", action: "解除配对") {
@@ -188,9 +247,7 @@ private struct ConnectionCard: View {
                 }
             }
             DividerLine()
-            ExtensionControls(manager: manager, side: side, registered: ready, session: linked,
-                              instructionsVisible: $instructionsVisible, reveal: { locate(.reveal) })
-            if (linked == nil && !waiting) || instructionsVisible { installation.disabled(waiting) }
+            extensionSection(ready: ready, linked: linked, waiting: waiting)
         }.card()
     }
 }

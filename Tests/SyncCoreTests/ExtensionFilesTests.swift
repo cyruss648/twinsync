@@ -142,6 +142,36 @@ final class ExtensionFilesTests: XCTestCase {
         XCTAssertFalse(files.fileExists(atPath: sample.directory.path))
     }
 
+    func testZenInstallerIsBoundToAppResourcesAndIndependentOfUnpackedCopies() throws {
+        let sample = try fixture(.zen)
+        let file = sample.resources.appendingPathComponent("TwinSync-Zen.xpi")
+        let data = Data([0x50, 0x4b, 0x03, 0x04] + Array(repeating: 0, count: 48))
+        XCTAssertNil(try sample.manager.zenInstaller())
+        try data.write(to: file)
+        let package = try XCTUnwrap(sample.manager.zenInstaller())
+        XCTAssertEqual(package.url, file)
+        XCTAssertEqual(package.version, sample.version)
+        XCTAssertFalse(files.fileExists(atPath: sample.support.path))
+        try makeDirectory(sample.directory)
+        try Data("unrelated".utf8).write(to: sample.directory.appendingPathComponent("unexpected"))
+        XCTAssertThrowsError(try sample.manager.inspect(.zen))
+        XCTAssertEqual(try sample.manager.zenInstaller(), package)
+        try (data + Data([1])).write(to: file)
+        XCTAssertNotEqual(try sample.manager.zenInstaller(), package)
+        try Data("damaged".utf8).write(to: file)
+        XCTAssertThrowsError(try sample.manager.zenInstaller())
+        try files.removeItem(at: file)
+        let other = sample.root.appendingPathComponent("other.xpi")
+        try data.write(to: other)
+        try files.createSymbolicLink(at: file, withDestinationURL: other)
+        XCTAssertThrowsError(try sample.manager.zenInstaller())
+        XCTAssertEqual(try Data(contentsOf: other), data)
+        try files.removeItem(at: file)
+        try data.write(to: file)
+        try files.removeItem(at: sample.catalog)
+        XCTAssertThrowsError(try sample.manager.zenInstaller())
+    }
+
     func testInvalidManifestCannotChangeTheDestinationOrSwitchBrowsers() throws {
         for side in Side.allCases {
             let sample = try fixture(side)

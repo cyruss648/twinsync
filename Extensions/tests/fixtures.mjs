@@ -132,7 +132,7 @@ export function fakeTime() {
 
 export async function fakeBridge(side = 'chrome', nativeTimers = false, options = {}) {
   const data = fixture(side);
-  const storage = {};
+  const storage = options.storage ?? {};
   const ports = [];
   const badges = [];
   const injections = [];
@@ -157,7 +157,7 @@ export async function fakeBridge(side = 'chrome', nativeTimers = false, options 
     }
   };
   const api = {
-    runtime, bookmarks: data.bookmarks,
+    runtime, bookmarks: data.bookmarks, management: options.management,
     storage: { local: { async get() { return structuredClone(storage); }, async set(value) { Object.assign(storage, value); } } },
     alarms: { onAlarm: event(), async get() {}, async create(name, options) { alarms.push({ name, options }); } },
     action: { async setBadgeBackgroundColor() {}, async setBadgeText({ text }) { badges.push(text); } },
@@ -170,6 +170,8 @@ export async function fakeBridge(side = 'chrome', nativeTimers = false, options 
     }
   };
   startBridge(api, nativeTimers ? undefined : clock, options.fetchResource ?? (async () => ({ ok: false })));
+  if (options.installed) runtime.onInstalled.emit(options.installed);
+  if (options.startup) runtime.onStartup.emit();
   await flush();
   const sender = { id: runtime.id, url: runtime.getURL('popup.html') };
   const popup = (action, context = target) => new Promise(resolve => {
