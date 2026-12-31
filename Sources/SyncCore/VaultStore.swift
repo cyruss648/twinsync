@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Security
 
 /// Internal dependency boundary. The enclosing Vault serializes its calls.
@@ -134,30 +135,26 @@ final class KeychainVaultStore: VaultStore {
         return data
     }
 
-    /// Read the batch with one Keychain query so an access-controlled vault
-    /// presents one authentication request instead of one per account.
+    /// Read the batch through one LAContext. macOS does not allow
+    /// kSecMatchLimitAll to return password data, but the same context can be
+    /// reused for each exact account query and presents one authentication
+    /// request for the whole preview.
     func secrets(for items: [VaultItem]) throws -> [String: Data] {
         guard !items.isEmpty else { return [:] }
-        var request = base
-        request[kSecReturnAttributes as String] = true
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitAll
-        let (status, result) = security.copy(request)
-        if status == errSecItemNotFound { throw VaultError.notFound }
-        try check(status)
-        guard let rows = result as? [Fields] else { throw VaultError.invalidMetadata }
-        let expected = Dictionary(uniqueKeysWithValues: items.map { ($0.account, $0) })
-        var values = [String: Data](minimumCapacity: expected.count)
-        for row in rows {
-            guard let account = row[kSecAttrAccount as String] as? String else { throw VaultError.invalidMetadata }
-            guard let item = expected[account] else { continue }
-            guard row[kSecAttrGeneric as String] as? Data == attributes(item)[kSecAttrGeneric as String] as? Data,
-                  let data = row[kSecValueData as String] as? Data,
-                  values.updateValue(data, forKey: account) == nil else {
-                throw VaultError.invalidMetadata
-            }
+        let context = LAContext()
+        context.localizedReason = "验证双栖密码库"
+        var values = [String: Data](minimumCapacity: items.count)
+        for item in items {
+            var request = query(item)
+            request[kSecReturnData as String] = true
+            request[kSecMatchLimit as String] = kSecMatchLimitOne
+            request[kSecUseAuthenticationContext as String] = context
+            let (status, result) = security.copy(request)
+            if status == errSecItemNotFound { throw VaultError.notFound }
+            try check(status)
+            guard let data = result as? Data else { throw VaultError.invalidMetadata }
+            values[item.account] = data
         }
-        guard values.count == expected.count else { throw VaultError.notFound }
         return values
     }
 

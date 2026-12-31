@@ -8,7 +8,8 @@ private final class VaultSecurityFixture {
     typealias Fields = VaultSecurity.Fields
     var records: [String: Fields] = [:]
     var secretQueries: [String] = []
-    var bulkSecretReads = 0
+    var contextSecretQueries = 0
+    var authenticationContextIDs: Set<ObjectIdentifier> = []
     var insertCount = 0
     var updateCount = 0
     var deleteCount = 0
@@ -45,14 +46,7 @@ private final class VaultSecurityFixture {
             checkScope(query, single: false)
             XCTAssertEqual(query[kSecMatchLimit as String] as? String, kSecMatchLimitAll as String)
             guard !records.isEmpty else { return (errSecItemNotFound, nil) }
-            let includeData = query[kSecReturnData as String] as? Bool == true
-            if includeData {
-                bulkSecretReads += records.count
-                if let readFailure { return (readFailure, nil) }
-            }
-            var rows = records.values.map { record in
-                includeData ? record : record.filter { $0.key != kSecValueData as String }
-            }
+            var rows = records.values.map { $0.filter { $0.key != kSecValueData as String } }
             if duplicateMetadata { rows.append(rows[0]) }
             if corruptMetadata { rows[0][kSecAttrGeneric as String] = Data("unsupported-version".utf8) }
             return (errSecSuccess, rows)
@@ -60,6 +54,10 @@ private final class VaultSecurityFixture {
         checkScope(query, single: true)
         XCTAssertEqual(query[kSecReturnData as String] as? Bool, true)
         XCTAssertEqual(query[kSecMatchLimit as String] as? String, kSecMatchLimitOne as String)
+        if let context = query[kSecUseAuthenticationContext as String] as? NSObject {
+            contextSecretQueries += 1
+            authenticationContextIDs.insert(ObjectIdentifier(context))
+        }
         guard let key = match(query) else { return (errSecItemNotFound, nil) }
         secretQueries.append(key)
         if let readFailure { return (readFailure, nil) }
@@ -158,22 +156,26 @@ final class VaultStoreTests: XCTestCase {
     func testCSVOnlyChecksOverlappingSecretsAndFailsBeforeWritingIfReadIsDenied() throws {
         let fixture = VaultSecurityFixture()
         let vault = fixture.makeVault()
-        _ = try vault.add(origin: "https://one.test", username: "a", password: "original")
+        let existing = try vault.add(origin: "https://one.test", username: "a", password: "original")
         try vault.add(origin: "https://unrelated.test", username: "b", password: "untouched")
         let data = Data("url,username,password\nhttps://new.test,c,eligible\nhttps://one.test,a,original\n".utf8)
         fixture.readFailure = errSecUserCanceled
         XCTAssertThrowsError(try vault.importCSV(data)) {
             XCTAssertEqual($0 as? VaultError, .keychain(errSecUserCanceled))
         }
-        XCTAssertEqual(fixture.bulkSecretReads, 2)
+        XCTAssertEqual(fixture.secretQueries, [existing.account])
+        XCTAssertEqual(fixture.contextSecretQueries, 1)
         XCTAssertEqual(fixture.insertCount, 2)
         XCTAssertEqual(try vault.list().count, 2)
         fixture.readFailure = nil
+        fixture.authenticationContextIDs.removeAll()
         let preview = try vault.previewCSV(data)
         XCTAssertEqual(preview.added, 1)
         XCTAssertEqual(preview.duplicates, 1)
         XCTAssertEqual(fixture.insertCount, 2)
-        XCTAssertEqual(fixture.bulkSecretReads, 4)
+        XCTAssertEqual(fixture.secretQueries, [existing.account, existing.account])
+        XCTAssertEqual(fixture.contextSecretQueries, 2)
+        XCTAssertEqual(fixture.authenticationContextIDs.count, 1)
     }
 
     func testCSVWithNoOverlappingAccountsDoesNotReadSecrets() throws {
@@ -185,7 +187,7 @@ final class VaultStoreTests: XCTestCase {
         let report = try vault.previewCSV(data)
 
         XCTAssertEqual(report.added, 1)
-        XCTAssertEqual(fixture.bulkSecretReads, 0)
+        XCTAssertEqual(fixture.contextSecretQueries, 0)
         XCTAssertTrue(fixture.secretQueries.isEmpty)
     }
 
