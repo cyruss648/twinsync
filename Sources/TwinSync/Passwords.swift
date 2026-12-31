@@ -82,6 +82,11 @@ extension AppModel {
         }
         let ok: Bool
         do {
+            // CUA, Finder and launch services can open the app without making
+            // it the active application. Activate it before presenting the
+            // macOS authentication sheet so the user can actually see and
+            // complete the one verification request.
+            NSApp.activate(ignoringOtherApps: true)
             ok = try await session.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
         } catch { throw Problem("验证未完成，已取消操作。") }
         guard ok, !Task.isCancelled, generation == lockEpoch, context === session,
