@@ -5,9 +5,20 @@ import Security
 protocol VaultStore: AnyObject {
     func metadata() throws -> [VaultItem]
     func secret(for item: VaultItem) throws -> Data
+    func secrets(for items: [VaultItem]) throws -> [String: Data]
     func insert(_ item: VaultItem, password: Data) throws
     func replace(_ old: VaultItem, with item: VaultItem, password: Data) throws
     func remove(_ item: VaultItem) throws
+}
+
+extension VaultStore {
+    /// Stores without a bulk primitive retain the same behavior. The system
+    /// Keychain implementation overrides this with one access-controlled read.
+    func secrets(for items: [VaultItem]) throws -> [String: Data] {
+        var result = [String: Data](minimumCapacity: items.count)
+        for item in items { result[item.account] = try secret(for: item) }
+        return result
+    }
 }
 
 final class MemoryVaultStore: VaultStore {
@@ -121,6 +132,33 @@ final class KeychainVaultStore: VaultStore {
         try check(status)
         guard let data = result as? Data else { throw VaultError.invalidMetadata }
         return data
+    }
+
+    /// Read the batch with one Keychain query so an access-controlled vault
+    /// presents one authentication request instead of one per account.
+    func secrets(for items: [VaultItem]) throws -> [String: Data] {
+        guard !items.isEmpty else { return [:] }
+        var request = base
+        request[kSecReturnAttributes as String] = true
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitAll
+        let (status, result) = security.copy(request)
+        if status == errSecItemNotFound { throw VaultError.notFound }
+        try check(status)
+        guard let rows = result as? [Fields] else { throw VaultError.invalidMetadata }
+        let expected = Dictionary(uniqueKeysWithValues: items.map { ($0.account, $0) })
+        var values = [String: Data](minimumCapacity: expected.count)
+        for row in rows {
+            guard let account = row[kSecAttrAccount as String] as? String else { throw VaultError.invalidMetadata }
+            guard let item = expected[account] else { continue }
+            guard row[kSecAttrGeneric as String] as? Data == attributes(item)[kSecAttrGeneric as String] as? Data,
+                  let data = row[kSecValueData as String] as? Data,
+                  values.updateValue(data, forKey: account) == nil else {
+                throw VaultError.invalidMetadata
+            }
+        }
+        guard values.count == expected.count else { throw VaultError.notFound }
+        return values
     }
 
     func insert(_ item: VaultItem, password: Data) throws {

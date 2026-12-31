@@ -143,6 +143,10 @@ extension AppModel {
     }
     func checkTimeout() {
         cancelInvalidFill()
+        // Keep the authenticated session alive while an import or export is
+        // reading and writing the vault. The operation owns its busy state and
+        // will release it before the next timeout check.
+        guard !busy else { return }
         if (unlocked || context != nil) && Date().timeIntervalSince(lastUse) >= 120 { lock() }
     }
     func lock() {

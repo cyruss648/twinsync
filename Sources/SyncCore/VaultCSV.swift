@@ -175,12 +175,16 @@ struct VaultCSV {
         for item in try store.metadata() {
             guard existing.updateValue(item, forKey: item.account) == nil else { throw VaultError.invalidMetadata }
         }
+        // Restrict the access-controlled read to accounts represented in this
+        // import. A CSV containing only new accounts must not unlock the vault.
+        let overlappingItems = groups.compactMap { existing[$0.item.account] }
+        let existingSecrets = try store.secrets(for: overlappingItems)
         var eligible: [Group] = []
         // Complete parsing and conflict checks before the first mutation. Read only
         // one exact existing record for each overlapping account, never all secrets.
         for group in groups {
             if let current = existing[group.item.account] {
-                let password = try store.secret(for: current)
+                guard let password = existingSecrets[current.account] else { throw VaultError.notFound }
                 for record in group.records {
                     let same = record.password == password
                     report.record(record.id, same ? .duplicate : .conflict, item: current,
