@@ -92,13 +92,23 @@ jobs:
           ALLOW_SUBMIT: ${{ github.event_name == 'push' && github.ref_type == 'tag' || inputs.sign_zen == true }}
         run: |
           set -euo pipefail
+          if [[ "${GITHUB_REF_NAME:-}" == v1.1.* ]]; then
+            echo "历史 1.1.x 发布不包含 Zen 签名包。"
+            exit 0
+          fi
           umask 077
           args=(--source "$RUNNER_TEMP/zen-source.zip" --output "$RUNNER_TEMP/TwinSync-Zen.xpi")
           if [[ "$ALLOW_SUBMIT" == true ]]; then args+=(--allow-submit); fi
           python3 -I -B Scripts/zen_amo.py "${args[@]}"
       - &zen_verify
         name: Verify AMO trust root, signed identity and exact extension bytes
-        run: python3 -I -B Scripts/zen_package.py verify "$RUNNER_TEMP/TwinSync-Zen.xpi"
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_NAME:-}" == v1.1.* ]]; then
+            echo "历史 1.1.x 发布没有 Zen XPI 可验证。"
+            exit 0
+          fi
+          python3 -I -B Scripts/zen_package.py verify "$RUNNER_TEMP/TwinSync-Zen.xpi"
       - &stage
         name: Stage the universal app without signing secrets
         env:
@@ -110,6 +120,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 022
+          if [[ "${GITHUB_REF_NAME:-}" == v1.1.* ]]; then unset TWIN_ZEN_XPI; fi
           bash Scripts/build.sh "$RUNNER_TEMP/TwinSync.app"
       - &sign
         name: Sign the staged app
