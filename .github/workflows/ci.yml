@@ -63,7 +63,7 @@ jobs:
       name: signing
       deployment: false
     # Both signing jobs present a real SwiftUI window before and after archiving.
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 65
     concurrency: &signing_queue
       group: twinsync-zen-signing
