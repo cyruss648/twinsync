@@ -182,6 +182,7 @@ struct Shell: View {
                 switch panel {
                 case let .book(item, folder, parent): BookEditor(model: model, old: item, folder: folder, parent: parent)
                 case let .password(item, origin): PasswordEditor(model: model, old: item, origin: origin)
+                case let .inspectPassword(item, request): SavedPasswordSheet(model: model, item: item, request: request)
                 case let .inbound(asset, source, url): ImportSheet(model: model, asset: asset, source: source, initialURL: url)
                 case let .outbound(asset, ids, filtered):
                     ExportSheet(model: model, asset: asset, selection: ids, filtered: filtered)

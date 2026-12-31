@@ -345,6 +345,7 @@ private struct DirectReview {
     let details: OperationDetails
     let reappearing: Int
     let modifiesBrowser: Bool
+    let transfer: FirstTransfer?
 }
 
 /// A sheet owns one round of work at a time. Reserve the transition before
@@ -377,6 +378,8 @@ struct CompareSheet: View {
     @State private var flow = ReviewFlow()
     @State private var pendingDeletion: UUID?
     @State private var acknowledge = false
+    @State private var confirmHistoricalMerge = false
+    @State private var mode: DirectMode = .merge
     @Environment(\.dismiss) var dismiss
 
     private var busy: Bool { model.busy || flow.stage != .idle }
@@ -415,8 +418,10 @@ struct CompareSheet: View {
 
     private var comparison: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SheetHeader(icon: "arrow.triangle.2.circlepath", title: "\(side.title) 与资料库 · \(review?.value.label ?? "核对书签")",
-                        subtitle: "每项显示将改动的一端。只有浏览器与资料库回读一致后，才更新对照记录。")
+            SheetHeader(icon: mode == .toBrowser ? "arrow.right.circle" : "arrow.triangle.2.circlepath",
+                        title: "\(side.title) 与资料库 · \(review?.value.label ?? "核对书签")",
+                        subtitle: mode == .toBrowser ? "包含所选目录的全部资料库书签。仅新增 \(side.title) 缺少的书签和文件夹，资料库保持不变。" :
+                            "每项显示将改动的一端。只有浏览器与资料库回读一致后，才更新对照记录。")
             if let problem { Hint(text: problem, color: .rust) }
             if let review { changes(review) }
             else {
@@ -430,14 +435,17 @@ struct CompareSheet: View {
                 Button("重新核对") { read() }.buttonStyle(.lightAction)
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
-                if let review, review.value.plan.conflicts.isEmpty {
+                if let review, review.value.plan.conflicts.isEmpty,
+                   mode == .merge || review.transfer?.canWrite == true {
                     let need = review.modifiesBrowser && ticket?.available != true
-                    Button(need ? "下一步 · 备份目标" : review.value.plan.operations.isEmpty ? "确认对照记录" : "应用所列变更") {
+                    let title = mode == .toBrowser ? "向 \(side.title) 补齐 \(review.transfer?.additions.count ?? 0) 项" :
+                        review.value.plan.operations.isEmpty ? "确认对照记录" : "应用所列变更"
+                    Button(need ? "下一步 · 备份目标" : title) {
                         guard ready(review) else { return }
                         if need { _ = flow.begin(.backingUp) }
                         else if review.value.plan.deletions > 0 { pendingDeletion = review.id }
                         else { commit(review) }
-                    }.buttonStyle(.primary).disabled(review.reappearing > 0 && !acknowledge)
+                    }.buttonStyle(.primary).disabled(!ready(review))
                 }
             }
         }
@@ -446,7 +454,26 @@ struct CompareSheet: View {
     @ViewBuilder private func changes(_ review: DirectReview) -> some View {
         let value = review.value
         let plan = value.plan
+        if review.transfer != nil {
+            Picker("同步方式", selection: $mode) {
+                Text("双向补齐").tag(DirectMode.merge)
+                Text("仅向 \(side.title) 补齐").tag(DirectMode.toBrowser)
+            }.pickerStyle(.segmented).disabled(ticket != nil)
+                .help(ticket == nil ? "单向补齐保留浏览器独有项目，不会把它们导入资料库。" : "更改同步方式前，请重新核对。")
+                .onChange(of: mode) { _, _ in acknowledge = false }
+        }
+        if backup?.isFirstTransfer == true {
+            Toggle("我确认从单向补齐前的快照恢复时将双向合并，\(side.title) 独有项目可能进入资料库。",
+                   isOn: $confirmHistoricalMerge)
+                .toggleStyle(.checkbox).font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
+        }
         if let ticket, flow.stage == .idle, ticket.available { BackupSummary(ticket: ticket) }
+        else if mode == .toBrowser, let issue = review.transfer?.problem {
+            Hint(text: issue, color: .ember)
+        }
+        else if mode == .toBrowser {
+            Hint(text: "本次不建立双向对照。下次核对仍可选择单向补齐。", color: .ocean)
+        }
         else if value.backup != nil || value.recovery || plan.isFirstSync {
             Hint(text: value.backup != nil ? "恢复会合并资料库、当前浏览器和选定的旧快照。仅补回缺少的项目，保留现有内容。" :
                 "本次只补齐缺少的书签，保留两端原有内容。后续核对才会识别改名、移动和删除。", color: .ocean)
@@ -460,6 +487,17 @@ struct CompareSheet: View {
                     }
                 }.padding(.trailing, 5)
             }
+        } else if mode == .toBrowser, let transfer = review.transfer {
+            HStack {
+                StatLabel(label: "向 \(side.title) 新增", count: transfer.additions.count, color: .ocean)
+                StatLabel(label: "\(side.title) 独有 · 不入库", count: transfer.browserOnly, color: .iris)
+            }
+            if transfer.additions.isEmpty {
+                EmptyNote(icon: "checkmark.circle", title: "\(side.title) 已补齐",
+                          message: "所选范围内没有缺少的书签或文件夹。本次无需写入，可直接关闭。")
+            } else {
+                operationList(transfer.additions, review: review)
+            }
         } else {
             HStack {
                 StatLabel(label: "新增", count: plan.creations, color: .ocean)
@@ -472,14 +510,18 @@ struct CompareSheet: View {
             if plan.operations.isEmpty {
                 EmptyNote(icon: "checkmark.circle", title: "两端内容一致", message: "确认后记录本次对应关系，不写入浏览器。")
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(plan.operations) { operation in
-                            ReviewChange(side: side, operation: operation, details: review.details)
-                        }
-                    }.padding(.trailing, 5)
-                }
+                operationList(plan.operations, review: review)
             }
+        }
+    }
+
+    private func operationList(_ operations: [BookmarkOperation], review: DirectReview) -> some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(operations) { operation in
+                    ReviewChange(side: side, operation: operation, details: review.details)
+                }
+            }.padding(.trailing, 5)
         }
     }
 
@@ -501,27 +543,38 @@ struct CompareSheet: View {
     }
 
     private func ready(_ current: DirectReview) -> Bool {
-        !busy && review?.id == current.id && current.value.plan.conflicts.isEmpty &&
-            (current.reappearing == 0 || acknowledge)
+        guard !busy, review?.id == current.id, current.value.plan.conflicts.isEmpty else { return false }
+        if backup?.isFirstTransfer == true, !confirmHistoricalMerge { return false }
+        if mode == .toBrowser { return current.transfer?.canWrite == true }
+        return current.reappearing == 0 || acknowledge
     }
 
     private func show(_ value: DirectPlan) async throws {
         let initial = value.initial, plan = value.plan, catalogue = model.state.catalogue
         let browser = side.browser, projected = value.projectedLibrary
         let checkHeld = plan.conflicts.isEmpty
-        let (details, held) = await Task.detached(priority: .userInitiated) {
+        let (details, held, transfer) = await Task.detached(priority: .userInitiated) {
             let index = OperationDetails(initial: initial, plan: plan)
             let count = checkHeld ? catalogue.heldReimports(in: projected, source: browser) : 0
-            return (index, count)
+            return (index, count, FirstTransfer(value))
         }.value
         guard model.state.catalogue.revision == value.revision, model.lockEpoch == value.authorization,
               model.pairedSession(side)?.id == value.session else {
             throw Problem("授权、配置或资料库已变化，请重新核对。")
         }
-        review = DirectReview(value: value, details: details, reappearing: held, modifiesBrowser: value.modifiesBrowser)
+        guard mode == .merge || transfer != nil else {
+            throw Problem("当前状态已无法单向补齐。请关闭窗口后重新核对。")
+        }
+        review = DirectReview(value: value, details: details, reappearing: held, modifiesBrowser: value.modifiesBrowser,
+                              transfer: transfer)
         ticket = nil
         acknowledge = false
+        confirmHistoricalMerge = false
         problem = nil
+    }
+
+    private func issue(_ error: Error) -> String {
+        FirstTransfer.interruptionGuide(model.state) ?? side.relabel(error.localizedDescription)
     }
 
     private func read(automatic: Bool = false) {
@@ -536,7 +589,7 @@ struct CompareSheet: View {
             do {
                 let value = try await model.makeDirectPlan(side, backup: backup, source: source)
                 try await show(value)
-            } catch { problem = side.relabel(error.localizedDescription) }
+            } catch { problem = issue(error) }
         }
     }
 
@@ -547,20 +600,20 @@ struct CompareSheet: View {
             do {
                 let value = try model.resolve(current.value, key: key, prefer: prefer)
                 try await show(value)
-            } catch { problem = side.relabel(error.localizedDescription) }
+            } catch { problem = issue(error) }
         }
     }
 
     private func commit(_ current: DirectReview) {
         guard ready(current), !current.modifiesBrowser || ticket?.available == true,
               flow.begin(.applying) else { return }
-        let approval = ticket
+        let approval = ticket, selectedMode = mode
         Task {
             defer { review = nil; ticket = nil; flow.finish(.applying) }
             do {
-                try await model.commitDirect(current.value, ticket: approval)
+                try await model.commitDirect(current.value, ticket: approval, mode: selectedMode)
                 dismiss()
-            } catch { problem = side.relabel(error.localizedDescription) }
+            } catch { problem = issue(error) }
         }
     }
 }

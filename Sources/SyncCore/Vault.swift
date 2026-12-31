@@ -224,6 +224,26 @@ public final class Vault: @unchecked Sendable {
         try processCSV(data, commit: false, excluding: excluding)
     }
 
+    /// The UI must authorize each click and re-read the selected file first.
+    /// Return one CSV value without reading any saved password or mutating the vault.
+    public func previewConflictPassword(_ row: VaultImportRow, from data: Data,
+                                        confirming preview: VaultImportReport,
+                                        excluding: Set<String> = []) throws -> String {
+        guard data.count <= Self.maxCSVBytes, preview.containsPreviewConflict(row), let ticket = row.ticket,
+              HMAC<SHA256>.isValidAuthenticationCode(ticket, authenticating: data, using: importKey)
+        else { throw VaultError.invalidConflict }
+        let (item, bytes) = try VaultCSV(data: data, excluding: excluding).selected(row)
+        return try lock.withLock {
+            // An internal CSV conflict must still have no local record. For
+            // existing accounts the revision must be unchanged since preview.
+            let current = try store.metadata().filter { $0.account == item.account }
+            guard current.count <= 1, current.first?.id == row.vaultID,
+                  let value = String(data: bytes, encoding: .utf8), Self.validPassword(value)
+            else { throw VaultError.invalidConflict }
+            return value
+        }
+    }
+
     public func importCSV(_ data: Data, excluding: Set<String> = [],
                           confirming preview: VaultImportReport? = nil) throws -> VaultImportReport {
         try processCSV(data, commit: true, excluding: excluding, confirming: preview)

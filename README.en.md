@@ -31,6 +31,10 @@ Select **体验示例** on the empty bookmark screen to try an in-memory library
 
 **Password CSV files are plain text.** Keep them off cloud drives, verify that skipped records still have a secure copy, then remove the exported files. Passkeys, one-time password seeds, cookies and sessions are outside the migration scope. Passwords live in the local macOS Keychain. Encrypted archives depend on that same user’s Keychain. Bookmarks, including URLs in snapshots, are stored as ordinary local files.
 
+### Inspect one password
+
+Unlock **密码库**, search for the account and click its eye icon. Authenticate on your Mac to display one saved password for up to 15 seconds. Moving focus away or clicking **隐藏** hides it sooner. If an import groups multiple passwords under a single website and username, use **查看此行密码** in **冲突** to check one candidate at a time. Pick at most one per account. CSV order does not establish recency. Unresolved rows may be left unchecked while other accounts are imported.
+
 ### Optional extensions
 
 Choose **登记本机连接** for each browser under **浏览器连接**. The copy icon next to the browser page address copies the URL for the address bar.
@@ -48,9 +52,11 @@ If the extension stays on **连接中**, open the browser’s bookmark manager i
 
 The password export shortcut can request a browser’s official settings page. In Chrome, if Accessibility access is already granted and the official export button can be identified, TwinSync can press it once. Authentication, saving, import confirmation and deletion remain under your control. Opening a browser cannot guarantee which profile it will select.
 
+For a first comparison without a baseline, **仅向 Zen 补齐** adds missing bookmarks to Zen after a verified backup of both data types. It uses every library bookmark under the paired roots, regardless of search or source filters. Zen-only items stay in Zen. This mode leaves the library untouched and creates no two-way baseline. To send only a selection from an existing library, use file export.
+
 ### Extension updates and rollback
 
-TwinSync 1.1.0 (build 3) includes version 1.0.3 of each extension. The app and extensions have separate version numbers. Under **浏览器连接**, compare the version running in the browser (**浏览器运行**), the files in the fixed folder (**固定目录**) and the version bundled with the app (**随应用提供**). **Check the running version after an update.**
+TwinSync 1.1.1 (build 4) includes version 1.0.3 of each extension. The app and extensions have separate version numbers. Under **浏览器连接**, compare the version running in the browser (**浏览器运行**), the files in the fixed folder (**固定目录**) and the version bundled with the app (**随应用提供**). **Check the running version after an update.**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="Docs/Images/connections-dark.png">

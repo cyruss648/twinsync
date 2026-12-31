@@ -203,18 +203,38 @@ extension AppModel {
         }
     }
 
-    func revealSecret(_ item: VaultItem, epoch: UUID) async throws -> String {
-        guard !busy else { throw Problem("请等待当前操作完成。") }
-        try requireEditor(item, epoch: epoch)
+    func requireViewer(_ item: VaultItem, epoch: UUID, inspection: UUID?) throws {
+        guard let inspection else { return try requireEditor(item, epoch: epoch) }
+        try requireVault(epoch)
+        guard page == .vault, case let .inspectPassword(selected, session) = panel, session == inspection,
+              selected.id == item.id, selected.sourceKey == item.sourceKey, containsCredential(item),
+              visibleCredentials.contains(where: { $0.id == item.id }) else {
+            throw Problem("账号或查看窗口已变化，请重新选择。")
+        }
+    }
+
+    func revealSecret(_ item: VaultItem, epoch: UUID, inspection: UUID? = nil,
+                      window: NSWindow, using peek: SavedPasswordPeek) async throws {
+        guard !busy, !peek.pending else { throw Problem("请等待当前操作完成。") }
+        try requireViewer(item, epoch: epoch, inspection: inspection)
         busy = true
         defer { busy = false }
-        try await authorize("显示 \(item.origin) 的登录密码")
-        try requireEditor(item, epoch: epoch)
-        do {
-            let value = try await Task.detached { [vault] in try vault.password(for: item.id) }.value
-            try requireEditor(item, epoch: epoch)
-            return value
-        } catch VaultError.notFound { throw closeStaleVault("该账号已变化，未显示密码。") }
+        let key = SavedPasswordContext(accountID: item.id, epoch: epoch, inspection: inspection)
+        let result = await peek.show(key, current: {
+            guard NSApp.isActive, window.isSheet, window.isKeyWindow, NSApp.keyWindow === window else { return false }
+            return (try? self.requireViewer(item, epoch: epoch, inspection: inspection)) != nil
+        }, authorize: {
+            try await self.authorize("显示 \(item.origin) 的登录密码")
+        }, read: {
+            do {
+                return try await Task.detached { [vault] in try vault.password(for: item.id) }.value
+            } catch VaultError.notFound {
+                throw self.closeStaleVault("该账号已变化，未显示密码。")
+            }
+        })
+        if result == .authorization { throw Problem("未完成身份验证，没有显示密码。") }
+        if result == .invalidated { throw Problem("读取失败，请重新核对这个账号。") }
+        guard peek.password(for: key) != nil else { throw Problem("查看请求已过期。请回到此窗口重新验证。") }
     }
 
     func editSecret(_ old: VaultItem?, origin: String, username: String, value: String, epoch: UUID) async throws {

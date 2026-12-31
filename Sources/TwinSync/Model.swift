@@ -42,6 +42,7 @@ enum Asset: String, Identifiable {
 enum Panel: Identifiable {
     case book(Mark?, folder: Bool, parent: String)
     case password(VaultItem?, origin: String)
+    case inspectPassword(VaultItem, UUID)
     case inbound(Asset, VaultBrowser, URL?)
     case outbound(Asset, Set<String>?, filtered: Bool)
     case pair(UUID)
@@ -52,6 +53,7 @@ enum Panel: Identifiable {
         switch self {
         case .book: return "book"
         case .password: return "password"
+        case let .inspectPassword(_, session): return "inspect-" + session.uuidString
         case .inbound: return "inbound"
         case .outbound: return "outbound"
         case .pair: return "pair"
@@ -62,7 +64,7 @@ enum Panel: Identifiable {
     }
     var sensitive: Bool {
         switch self {
-        case .password, .inbound(.password, _, _), .outbound, .compare, .restoreBackup: return true
+        case .password, .inspectPassword, .inbound(.password, _, _), .outbound, .compare, .restoreBackup: return true
         default: return false
         }
     }

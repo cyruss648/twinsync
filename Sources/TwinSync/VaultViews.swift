@@ -102,7 +102,7 @@ struct VaultPage: View {
         let accounts = model.visibleCredentials
         HStack(spacing: 9) {
             Tag(text: "已解锁", color: .ocean)
-            Text("2 分钟无操作后上锁").note()
+            Text("点眼睛查看单条密码 · 2 分钟无操作后上锁").note()
             Spacer()
             Menu {
                 Button("全部来源") { choose(nil) }
@@ -156,15 +156,17 @@ struct VaultPage: View {
                 .width(min: 90, ideal: 105, max: 126)
             TableColumn("操作") { item in
                 HStack(spacing: 0) {
+                    IconButton(title: "查看密码", symbol: "eye", color: .ocean) { inspect(item) }
                     IconButton(title: "复制密码，30 秒后清理", symbol: "doc.on.doc") { model.copySecret(item) }
                     IconButton(title: "编辑密码", symbol: "pencil") { edit(item) }
                     IconButton(title: "永久删除本机密码", symbol: "trash", color: .rust) { model.deleteAccount(item) }
                 }.disabled(!model.canPresent)
-            }.width(107)
+            }.width(132)
         }.tableStyle(.inset(alternatesRowBackgrounds: false))
         .contextMenu(forSelectionType: String.self) { ids in
             if model.canPresent {
                 if ids.count == 1, let item = accounts.first(where: { ids.contains($0.id) }) {
+                    Button("查看密码…") { inspect(item) }
                     Button("编辑…") { edit(item) }
                     Button("复制密码…") { model.copySecret(item) }
                     Button("永久删除…", role: .destructive) { model.deleteAccount(item) }
@@ -208,6 +210,12 @@ struct VaultPage: View {
             .overlay(RoundedRectangle(cornerRadius: 19).strokeBorder(Color.line))
             .padding(.horizontal, 28).padding(.bottom, 28)
     }
+    private func inspect(_ item: VaultItem) {
+        guard model.canPresent, model.unlocked, model.page == .vault, model.fill == nil,
+              model.visibleCredentials.contains(where: { $0.id == item.id }) else { return }
+        model.touch()
+        model.panel = .inspectPassword(item, UUID())
+    }
     private func edit(_ item: VaultItem) {
         guard model.canPresent, model.page == .vault, model.visibleCredentials.contains(where: { $0.id == item.id }) else { return }
         model.touch()
@@ -222,7 +230,12 @@ struct PasswordEditor: View {
     @State private var username = ""
     @State private var password = ""
     @State private var visible = false
-    @State private var revealed: String?
+    @StateObject private var peek = SavedPasswordPeek()
+    private var revealed: String? {
+        guard let old, model.unlocked else { return nil }
+        return peek.password(for: SavedPasswordContext(accountID: old.id, epoch: model.lockEpoch,
+                                                       inspection: nil))
+    }
     @State private var revealID = UUID()
     @State private var editorEpoch: UUID?
     @State private var problem: String?
@@ -250,9 +263,7 @@ struct PasswordEditor: View {
                 HStack(spacing: 5) {
                     Group {
                         if let revealed {
-                            ScrollView([.horizontal, .vertical]) {
-                                Text(verbatim: revealed).font(.system(.body, design: .monospaced)).fixedSize()
-                            }.frame(height: revealed.contains(where: \.isNewline) ? 52 : 18).privacySensitive()
+                            ProtectedPasswordText(secret: revealed).frame(height: 18)
                         } else if visible { TextField("密码", text: $password).privacySensitive() }
                         else { SecureField(old == nil ? "输入新密码" : "留空沿用原密码", text: $password) }
                     }.field().onChange(of: password) { _, _ in model.touch() }
@@ -261,8 +272,9 @@ struct PasswordEditor: View {
                     Button("随机生成") {
                         do {
                             password = try Vault.generatePassword()
-                            revealed = nil
+                            peek.hide()
                             visible = true
+                            revealID = UUID()
                             model.touch()
                         } catch { problem = error.localizedDescription }
                     }.buttonStyle(.smallAction)
@@ -277,7 +289,7 @@ struct PasswordEditor: View {
                 Spacer()
                 Button("取消") { dismiss() }.buttonStyle(.secondaryAction).keyboardShortcut(.cancelAction)
                 Button("验证并保存") {
-                    revealed = nil
+                    peek.hide()
                     visible = false
                     if let old, (try? Vault.normalizedOrigin(for: origin)) != old.origin { confirmSite = true }
                     else { save() }
@@ -287,11 +299,19 @@ struct PasswordEditor: View {
             .onAppear { editorEpoch = model.lockEpoch; username = old?.username ?? "" }
             .onDisappear { clear() }
             .onChange(of: model.lockEpoch) { _, _ in clear() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+                visible = false
+                peek.lostFocus()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+                visible = false
+                peek.lostFocus()
+            }
             .task(id: revealID) {
-                guard revealed != nil else { return }
+                guard visible else { return }
                 let token = revealID
-                do { try await Task.sleep(for: .seconds(20)) } catch { return }
-                if revealID == token { revealed = nil }
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                if revealID == token { visible = false }
             }
             .disabled(model.busy || reading || !model.unlocked || model.fill != nil)
             .interactiveDismissDisabled(model.busy || reading)
@@ -305,13 +325,13 @@ struct PasswordEditor: View {
         editorEpoch = nil
         password = ""
         username = ""
-        revealed = nil
+        peek.hide()
         visible = false
         confirmSite = false
     }
 
     private func hideAndTouch() {
-        revealed = nil
+        peek.hide()
         visible = false
         model.touch()
     }
@@ -319,21 +339,19 @@ struct PasswordEditor: View {
     private func showSecret() {
         guard let epoch = editorEpoch, epoch == model.lockEpoch, !reading, !model.busy,
               model.unlocked, model.fill == nil else { return }
-        if revealed != nil { revealed = nil; return }
-        if visible || !password.isEmpty || old == nil { visible.toggle(); return }
+        if revealed != nil { peek.hide(); return }
+        if visible || !password.isEmpty || old == nil { visible.toggle(); revealID = UUID(); return }
         guard let old, (try? Vault.normalizedOrigin(for: origin)) == old.origin,
               username.utf8.elementsEqual(old.username.utf8) else {
             problem = "请先核对原网站和账号，再查看密码。"
             return
         }
+        guard let window = NSApp.keyWindow, window.isSheet else { return }
         reading = true
         Task {
             defer { reading = false }
             do {
-                let value = try await model.revealSecret(old, epoch: epoch)
-                guard editorEpoch == epoch, model.lockEpoch == epoch, model.unlocked else { return }
-                revealed = value
-                revealID = UUID()
+                try await model.revealSecret(old, epoch: epoch, window: window, using: peek)
                 problem = nil
             } catch {
                 if editorEpoch == epoch, model.lockEpoch == epoch { problem = error.localizedDescription }

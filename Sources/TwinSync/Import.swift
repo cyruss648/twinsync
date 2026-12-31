@@ -78,12 +78,27 @@ private struct ImportReceipt {
     }
 }
 
+struct ImportRowContext: Equatable {
+    let preview: UUID
+    let epoch: UUID
+    let source: VaultBrowser
+    let row: Int
+}
+
+typealias ImportPasswordPeek = PasswordPeek<ImportRowContext>
+
+extension PasswordPeek where Key == ImportRowContext {
+    var row: Int? { focus?.row }
+}
+
 struct ImportSheet: View {
     @ObservedObject var model: AppModel
     let asset: Asset
     @State var source: VaultBrowser
     let initialURL: URL?
     @StateObject private var form = Receiving()
+    @StateObject private var peek = ImportPasswordPeek()
+    @State private var previewID = UUID()
     @State private var imported: BookImport?
     @State private var passwordReport: VaultImportReport?
     @State private var input: Data?
@@ -151,6 +166,7 @@ struct ImportSheet: View {
                     Button(result.incomplete ? "关闭" : "完成") { dismiss() }.buttonStyle(.primary).keyboardShortcut(.defaultAction)
                 } else if previewing {
                     Button(onlyMatches ? "核对已有记录" : "确认导入") {
+                        peek.hide()
                         if !chosen.isEmpty { confirmReplacements = true } else { save() }
                     }.buttonStyle(.primary).disabled(!canCommit)
                 } else {
@@ -159,7 +175,7 @@ struct ImportSheet: View {
                 }
             }
         }.padding(25).frame(width: 634, height: 601)
-            .disabled(form.busy)
+            .disabled(form.busy || peek.pending)
             .interactiveDismissDisabled(form.busy)
             .onAppear {
                 guard !receivedInitialURL else { return }
@@ -167,7 +183,18 @@ struct ImportSheet: View {
                 if let initialURL { form.set(asset, url: initialURL) }
             }
             .onDisappear { clearPreview(); form.finish(model) }
-            .onChange(of: form.url(asset)) { _, url in if url != nil { problem = nil } }
+            .onChange(of: form.url(asset)) { _, url in
+                peek.hide()
+                if url != nil { problem = nil }
+            }
+            .onChange(of: selectedIssue) { _, _ in peek.hide() }
+            .onChange(of: model.lockEpoch) { _, _ in peek.hide() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+                peek.lostFocus()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+                peek.lostFocus()
+            }
             .alert("采用文件中选定的 \(chosen.count) 条密码？", isPresented: $confirmReplacements) {
                 Button("继续核对", role: .cancel) {}
                 Button("采用选中记录", role: .destructive) { save() }
@@ -299,29 +326,95 @@ struct ImportSheet: View {
             ScrollView {
                 LazyVStack(spacing: 3) {
                     ForEach(listed) { row in
-                        HStack {
-                            Text("#\(row.id)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Color.quiet).frame(width: 49)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(row.origin.isEmpty ? "字段不受支持或格式不正确" : row.origin).lineLimit(1)
-                                if !row.origin.isEmpty { Text(row.username.isEmpty ? "无用户名" : row.username).font(.system(size: 11.5)).foregroundStyle(Color.quiet).lineLimit(1) }
-                            }
-                            Spacer()
-                            if row.canResolve, let key = row.sourceKey {
-                                Toggle("采用此行", isOn: Binding(get: { chosen[key] == row.id }, set: {
-                                    chosen[key] = $0 ? row.id : nil
-                                    model.touch()
-                                })).toggleStyle(.checkbox)
-                            } else {
-                                Tag(text: row.status == .added ? "新增" : row.status == .duplicate ? "相同" :
-                                    row.status == .held ? "暂缓" : row.status == .conflict ? "需重新预览" : "跳过")
-                            }
-                        }.frame(height: 41).padding(.horizontal, 6)
+                        passwordRow(row)
                     }
                 }
             }
         }
     }
+    private func peekContext(_ row: VaultImportRow) -> ImportPasswordPeek.Context {
+        .init(preview: previewID, epoch: model.lockEpoch, source: source, row: row.id)
+    }
+    private func passwordRow(_ row: VaultImportRow) -> some View {
+        let context = peekContext(row)
+        let showing = model.unlocked && peek.password(for: context) != nil
+        return VStack(spacing: 3) {
+            HStack {
+                Text("#\(row.id)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Color.quiet).frame(width: 49)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(row.origin.isEmpty ? "字段不受支持或格式不正确" : row.origin).lineLimit(1)
+                    if !row.origin.isEmpty {
+                        Text(row.username.isEmpty ? "无用户名" : row.username)
+                            .font(.system(size: 11.5)).foregroundStyle(Color.quiet).lineLimit(1)
+                    }
+                }
+                Spacer()
+                if row.canResolve, let key = row.sourceKey {
+                    Button(showing ? "隐藏" : "查看此行密码") {
+                        if showing { peek.hide() } else { viewConflict(row) }
+                    }.buttonStyle(.lightAction).fixedSize()
+                        .help("每次验证后仅显示本行密码，15 秒后或离开窗口时隐藏。")
+                    Toggle("采用此行", isOn: Binding(get: { chosen[key] == row.id }, set: {
+                        peek.hide()
+                        chosen[key] = $0 ? row.id : nil
+                        model.touch()
+                    })).toggleStyle(.checkbox).fixedSize()
+                } else {
+                    Tag(text: row.status == .added ? "新增" : row.status == .duplicate ? "相同" :
+                        row.status == .held ? "暂缓" : row.status == .conflict ? "需重新预览" : "跳过")
+                }
+            }.frame(height: 41)
+            if showing, let value = peek.password(for: context) {
+                HStack(spacing: 10) {
+                    ProtectedPasswordText(secret: value).frame(maxWidth: .infinity).frame(height: 42)
+                    Text("15 秒后隐藏").note().fixedSize()
+                }.padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(Color.iris.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }.padding(.horizontal, 6)
+            .onDisappear { if peek.row == row.id { peek.hide() } }
+    }
+    private func viewConflict(_ row: VaultImportRow) {
+        guard !peek.pending else { return }
+        peek.hide()
+        guard row.canResolve, let report = passwordReport, report.rows.contains(row),
+              let file = form.passURL, let original = verifiedSelection(),
+              let window = NSApp.keyWindow else { return }
+        problem = nil
+        let context = peekContext(row), vault = model.vault, excluded = heldKeys
+        Task { @MainActor in
+            let failure = await peek.show(context, current: {
+                guard context == peekContext(row), model.unlocked, model.page == .vault,
+                      case .inbound(.password, _, _) = model.panel, canPreview, !confirmReplacements,
+                      selectedIssue == "冲突", passwordReport != nil, input != nil,
+                      excluded == heldKeys, file == form.passURL, model.fill == nil else { return false }
+                guard NSApp.isActive, window.isSheet, window.isKeyWindow, window === NSApp.keyWindow else {
+                    problem = "窗口未处于前台。请回到此窗口重新验证。"
+                    return false
+                }
+                return verifiedSelection() == original
+            }, authorize: {
+                try await model.authorize("查看 \(context.source.title) 导入文件第 \(row.id) 行的密码")
+            }, read: {
+                try await Task.detached(priority: .userInitiated) {
+                    let data = try TransferFiles.read(file, limit: Vault.maxCSVBytes, expected: original)
+                    return try vault.previewConflictPassword(row, from: data, confirming: report, excluding: excluded)
+                }.value
+            })
+            guard let failure, context == peekContext(row), model.unlocked else { return }
+            switch failure {
+            case .authorization:
+                problem = "未完成身份验证，没有显示密码。"
+            case .invalidated:
+                clearPreview()
+                form.approved = false
+                problem = "无法核对此行，请确认原文件并重新预览。"
+            }
+        }
+    }
     private func clearPreview() {
+        peek.hide()
+        previewID = UUID()
         imported = nil
         passwordReport = nil
         input = nil
@@ -363,6 +456,7 @@ struct ImportSheet: View {
                         return (data, try vault.previewCSV(data, excluding: blocked))
                     }.value
                     guard epoch == model.lockEpoch else { return }
+                    previewID = UUID()
                     input = bytes
                     passwordReport = report
                     selectedIssue = report.conflicts == 0 ? "其他" : "冲突"
@@ -372,6 +466,7 @@ struct ImportSheet: View {
         }
     }
     private func save() {
+        peek.hide()
         guard canCommit, verifiedSelection() != nil else { return }
         form.busy = true
         problem = nil

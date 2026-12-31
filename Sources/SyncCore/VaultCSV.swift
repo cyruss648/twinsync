@@ -30,6 +30,12 @@ public struct VaultImportReport: Equatable, Sendable {
     public fileprivate(set) var rows: [VaultImportRow] = []
     fileprivate var previewToken: Data?
 
+    /// Only an original preview can authorize a row. A commit receipt can also
+    /// contain resolvable conflicts, but it has no preview token.
+    func containsPreviewConflict(_ row: VaultImportRow) -> Bool {
+        row.canResolve && previewToken == row.ticket && rows.contains(row)
+    }
+
     fileprivate mutating func record(_ id: Int, _ status: VaultImportStatus, item: VaultItem? = nil,
                                      vaultID: String? = nil, ticket: Data? = nil) {
         switch status {

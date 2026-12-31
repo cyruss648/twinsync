@@ -151,6 +151,7 @@ extension AppModel {
         refreshSessions()
     }
     func makeDirectPlan(_ side: Side, backup: BackupRef?, source: Side?) async throws -> DirectPlan {
+        if let issue = FirstTransfer.interruptionGuide(state) { throw Problem(issue) }
         guard !extensions.reloading(side), let bound = state.links[side], let remote = pairedSession(side), remote.paired else {
             throw Problem("请先完成 \(side.title) 配对，并保持浏览器在线。")
         }
@@ -166,6 +167,7 @@ extension AppModel {
             historic = try store.readBackup(backup)[source]
         }
         if let pending = state.interrupted {
+            if let issue = FirstTransfer.interruptionGuide(state) { throw Problem(issue) }
             guard let ref = state.backups.first(where: { $0.id == pending }),
                   ref.side == side, ref.links[side] == bound else {
                 throw Problem("请先核对未完成同步的原浏览器配置，或在活动与备份中重置未完成的同步。")
@@ -199,57 +201,41 @@ extension AppModel {
             throw Problem("本次授权、连接或资料库有变化，已停止后续写入。请重新预览。")
         }
     }
-    func commitDirect(_ preview: DirectPlan, ticket: BackupTicket?) async throws {
+    func commitDirect(_ preview: DirectPlan, ticket: BackupTicket?, mode: DirectMode = .merge) async throws {
         let side = preview.side
         guard let store, !busy else { throw Problem("资料库不可用或正在处理其他操作。") }
         try validateDirect(preview)
         busy = true
         defer { busy = false }
         do {
-            if preview.modifiesBrowser {
-                guard let ticket else { throw Problem("写入浏览器前必须完成本次完整备份。") }
-                let expected = preview.initial[side], instance = preview.link.instance
-                try await Task.detached { try ticket.consumeDirect(side: side, instance: instance, expected: expected) }.value
-            }
-            let result = try await preview.clients.execute(plan: preview.plan, expected: preview.initial, validate: {
+            let next = try await preview.execute(mode: mode, ticket: ticket, current: { self.state }, validate: {
                 try self.validateDirect(preview)
             }) {
-                try self.validateDirect(preview)
-                self.state = try store.begin(preview.initial, state: self.state, side: side)
+                self.state = try store.begin(preview.initial, state: self.state, side: side, toBrowserOnly: mode == .toBrowser)
             }
             try validateDirect(preview)
-            var next = state
-            var verified = Set<String>()
-            if !preview.plan.isFirstSync, !preview.recovery, preview.backup == nil {
-                let prior = state.baselines[side.rawValue]?.pairs ?? []
-                verified = Set(prior.map { side == .chrome ? $0.zen.id : $0.chrome.id })
-                    .subtracting(result.snapshots[side.other].items.map(\.id))
-            }
-            try next.catalogue.integrate(result.snapshots[side.other], roots: preview.link.signature,
-                                         target: side.browser, verifiedDeletions: verified)
-            next.baselines[side.rawValue] = result.baseline
-            next.lastSync[side.rawValue] = Date()
-            next.interrupted = nil
-            next.log(preview.backup == nil ? .sync : .restore,
-                     "\(side.title) 与资料库已核验，新增 \(preview.plan.creations)，修改 \(preview.plan.modifications)，删除 \(preview.plan.deletions)")
             try persist(next)
             dirty.remove(side)
-            notice("已回读并核验 \(side.title) 与资料库两端。")
+            notice(mode == .toBrowser ? "已补齐并回读核验 \(side.title)，资料库书签保持不变。" : "已回读并核验 \(side.title) 与资料库两端。")
         } catch {
-            if state.interrupted != nil { log(.interrupted, "\(side.title) 的写入未完成，需重新核对") }
+            if state.interrupted != nil {
+                log(.interrupted, FirstTransfer.interruptionGuide(state) ?? "\(side.title) 的写入未完成，需重新核对")
+            }
             if panel == nil { self.error = error.localizedDescription }
             throw error
         }
     }
     func resetRecovery() {
         guard canPresent, let pending = state.interrupted, let ref = state.backups.first(where: { $0.id == pending }) else { return }
-        confirmation = Confirmation(title: "结束未完成的同步？", message: "不会重试旧操作。下次与 \(ref.side.title) 核对时只合并补缺。现有备份仍然保留。", action: "重建同步记录") { [weak self] in
+        let message = ref.isFirstTransfer ?
+            "只结束这次中断记录，保留当前书签、配对和备份。请核对 \(ref.side.title) 现状，重新选择「仅向 \(ref.side.title) 补齐」。若仍有缺项，请重新备份后再补齐。" :
+            "不会重试旧操作。下次与 \(ref.side.title) 核对时只合并补缺。现有备份仍然保留。"
+        confirmation = Confirmation(title: ref.isFirstTransfer ? "结束未完成的单向补齐？" : "结束未完成的同步？",
+                                    message: message, action: ref.isFirstTransfer ? "结束本次补齐" : "重建同步记录") { [weak self] in
             guard let self, self.writable, self.state.interrupted == pending else { return }
             do {
                 var next = self.state
-                next.interrupted = nil
-                next.baselines[ref.side.rawValue] = nil
-                next.log(.setup, "已重置 \(ref.side.title) 的对照记录")
+                try next.endRecovery(ref)
                 try self.persist(next)
             } catch { self.error = error.localizedDescription }
         }

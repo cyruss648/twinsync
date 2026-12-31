@@ -22,8 +22,12 @@ public struct BackupRef: Codable, Identifiable, Equatable, Sendable {
     public let zenCount: Int
     public let links: LinkPair
     public let side: Side
-    public init(snapshots: Snapshots, links: LinkPair, side: Side) {
+    // Missing in older v1 records. No existing snapshot bytes need rewriting.
+    private let toBrowserOnly: Bool?
+    public var isFirstTransfer: Bool { toBrowserOnly == true }
+    public init(snapshots: Snapshots, links: LinkPair, side: Side, toBrowserOnly: Bool = false) {
         self.side = side
+        self.toBrowserOnly = toBrowserOnly ? true : nil
         self.id = UUID()
         self.date = Date()
         self.chromeCount = snapshots.chrome.items.count
@@ -41,6 +45,10 @@ public struct LibraryState: Codable, Equatable {
     public var interrupted: UUID?
     public var events: [Event] = []
     public var backups: [BackupRef] = []
+    public var interruptedFirstTransfer: BackupRef? {
+        guard let interrupted else { return nil }
+        return backups.first { $0.id == interrupted && $0.isFirstTransfer }
+    }
     public init() {}
     public mutating func log(_ category: Event.Category, _ message: String) {
         events.insert(Event(category, message), at: 0)
@@ -96,8 +104,13 @@ public final class LibraryStore {
     }
     public func save(_ state: LibraryState) throws { try write(state, to: file) }
 
-    public func begin(_ snapshots: Snapshots, state: LibraryState, side: Side) throws -> LibraryState {
-        let ref = BackupRef(snapshots: snapshots, links: state.links, side: side)
+    public func begin(_ snapshots: Snapshots, state: LibraryState, side: Side,
+                      toBrowserOnly: Bool = false) throws -> LibraryState {
+        guard state.interruptedFirstTransfer == nil,
+              !toBrowserOnly || (state.interrupted == nil && state.baselines[side.rawValue] == nil) else {
+            throw Problem("单向补齐无法与其他同步共用恢复快照。请先处理未完成的操作。")
+        }
+        let ref = BackupRef(snapshots: snapshots, links: state.links, side: side, toBrowserOnly: toBrowserOnly)
         let url = backupURL(ref)
         try write(snapshots, to: url)
         var next = state
