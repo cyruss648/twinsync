@@ -7,18 +7,10 @@ struct ImportSummary {
     let report: VaultImportReport
     let resolvedIDs: Set<Int>
     var resolved: Int { resolvedIDs.count }
-    let resolutionFailures: Int
 }
 
 extension VaultItem {
     var label: String { username.isEmpty ? "未填写用户名" : username }
-}
-
-/// A Keychain operation and the encrypted reminder file are separate commits.
-/// Mark an uncertain outcome explicitly so a stale sheet cannot retry the edit.
-private struct VaultChangeWarning: Error {
-    let message: String
-    init(_ message: String) { self.message = message }
 }
 
 @MainActor
@@ -53,14 +45,9 @@ extension AppModel {
         } == true
     }
 
-    private func requireVault(_ epoch: UUID) throws {
-        guard !Task.isCancelled, epoch == lockEpoch, unlocked, !demo, !openExample, fatal == nil,
-              fill == nil else { throw Problem("密码库已锁定或操作已过期，请重新解锁并核对。") }
-    }
-
     private func requireEditor(_ old: VaultItem?, epoch: UUID) throws {
-        try requireVault(epoch)
-        guard page == .vault, case let .password(selected, _) = panel, selected?.id == old?.id,
+        try requireAccounts(epoch)
+        guard !legacyVault, page == .vault, case let .password(selected, _) = panel, selected?.id == old?.id,
               old.map(containsCredential) ?? true else { throw Problem("编辑的账号已变化，请重新选择。") }
     }
 
@@ -73,11 +60,11 @@ extension AppModel {
             throw Problem("系统无法验证身份。请先设置这台 Mac 的登录密码或触控 ID。")
         }
         let generation = lockEpoch
-        let started = Date()
+        let started = ContinuousClock.now
         context = session
-        lastUse = started
+        authenticationStarted = started
         defer {
-            if context === session { context = nil }
+            if context === session { context = nil; authenticationStarted = nil }
             session.invalidate()
         }
         let ok: Bool
@@ -90,85 +77,37 @@ extension AppModel {
             ok = try await session.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
         } catch { throw Problem("验证未完成，已取消操作。") }
         guard ok, !Task.isCancelled, generation == lockEpoch, context === session,
-              Date().timeIntervalSince(started) < 120, request.map(isCurrent) ?? (fill == nil) else {
+              started.duration(to: .now) < .seconds(120), request.map(isCurrent) ?? (fill == nil) else {
             throw Problem("验证已过期，请重新操作。")
         }
-        lastUse = Date()
     }
 
-    func unlock() async -> Bool {
-        guard !busy, !demo, !openExample, context == nil, panel == nil else { return false }
-        if unlocked { return true }
-        let request = fill, epoch = lockEpoch, area = page
-        busy = true
-        defer { busy = false; cancelInvalidFill() }
-        do {
-            let reason = request.map { "解锁双栖密码库，选择用于 \($0.origin) 的账号" } ?? "解锁双栖密码库，查看你在本机保存的账号"
-            try await authorize(reason, filling: request)
-            guard area == page else { return false }
-            try await loadAccounts(epoch: epoch, request: request, area: area)
-            return true
-        } catch {
-            if epoch == lockEpoch, area == page, request?.request == fill?.request {
-                self.error = error.localizedDescription
-            }
-            return false
-        }
-    }
-
-    private func loadAccounts(epoch: UUID, request: CredentialRequest? = nil, area: Area? = nil) async throws {
-        let (items, index) = try await Task.detached(priority: .userInitiated) { [vault, privateFile] in
-            let items = try vault.list()
-            let metadata = try privateFile?.load() ?? PrivateIndex()
-            return (items, metadata)
-        }.value
-        guard !Task.isCancelled, epoch == lockEpoch, area == nil || area == page,
-              request.map(isCurrent) ?? (fill == nil) else { throw Problem("密码库已上锁或当前请求已取消。") }
-        credentials = items
-        reminders = index
-        if page == .vault { selection.formIntersection(Set(visibleCredentials.map(\.id))) }
-        lastUse = Date()
-    }
-
-    private func closeStaleVault(_ reason: String) -> Problem {
+    func closeStaleVault(_ reason: String) -> Problem {
         lock()
-        let problem = Problem(reason + " 密码库已锁定，请重新解锁并核对，避免重复操作。")
+        credentials = nil
+        let problem = Problem(reason + " 已结束密码授权，请刷新账号列表后核对。")
+        accountLoadError = problem.description
         error = problem.description
         return problem
     }
 
     private func reloadAfterChange(epoch: UUID, completed: String) async throws {
-        guard epoch == lockEpoch, unlocked else { throw closeStaleVault(completed) }
-        do { try await loadAccounts(epoch: epoch) }
-        catch { throw closeStaleVault(completed + " 未能刷新账号和回写清单。") }
+        do {
+            let (items, index) = try await Task.detached { [vault, localPasswords, passwordDirectory] in
+                if localPasswords.exists { try PasswordArchiveMarker(directory: passwordDirectory).record() }
+                return (try vault.list(), try localPasswords.loadIndex())
+            }.value
+            try requireAccounts(epoch)
+            guard unlocked, localPasswords.isUnlocked else { throw VaultError.invalidMetadata }
+            credentials = items
+            reminders = index
+            indexReady = true
+            if page == .vault { selection.formIntersection(Set(visibleCredentials.map(\.id))) }
+        } catch {
+            throw closeStaleVault(completed + " 未能刷新账号或回写清单，请勿重复提交。")
+        }
     }
 
-    func touch() {
-        if unlocked { lastUse = Date() }
-    }
-    func checkTimeout() {
-        cancelInvalidFill()
-        // Keep the authenticated session alive while an import or export is
-        // reading and writing the vault. The operation owns its busy state and
-        // will release it before the next timeout check.
-        guard !busy else { return }
-        if (unlocked || context != nil) && Date().timeIntervalSince(lastUse) >= 120 { lock() }
-    }
-    func lock() {
-        context?.invalidate()
-        context = nil
-        publication.cancel()
-        publication = PublicationGuard()
-        lockEpoch = UUID()
-        credentials = nil
-        reminders = PrivateIndex()
-        cancelFill()
-        originFilter = ""
-        vaultBrowserFilter = nil
-        if page == .vault || page == .review { selection = []; search = ""; confirmation = nil }
-        if panel?.sensitive == true { panel = nil }
-        clearPasteboard()
-    }
     func clearPasteboard() {
         guard let count = copiedChangeCount else { return }
         let pasteboard = NSPasteboard.general
@@ -188,11 +127,11 @@ extension AppModel {
         Task {
             defer { busy = false }
             do {
-                try requireVault(epoch)
-                try await authorize("将 \(item.origin) 的密码复制到剪贴板")
+                try requireAccounts(epoch)
+                try await authorizePasswords("将 \(item.origin) 的密码复制到剪贴板")
                 try requireVault(epoch)
                 guard page == .vault, containsCredential(item) else { return }
-                let value = try await Task.detached { [vault] in try vault.password(for: item.id) }.value
+                let value = try await Task.detached { [vault] in try vault.password(for: item) }.value
                 try requireVault(epoch)
                 guard page == .vault, containsCredential(item) else { return }
                 let pasteboard = NSPasteboard.general
@@ -214,7 +153,7 @@ extension AppModel {
 
     func requireViewer(_ item: VaultItem, epoch: UUID, inspection: UUID?) throws {
         guard let inspection else { return try requireEditor(item, epoch: epoch) }
-        try requireVault(epoch)
+        try requireAccounts(epoch)
         guard page == .vault, case let .inspectPassword(selected, session) = panel, session == inspection,
               selected.id == item.id, selected.sourceKey == item.sourceKey, containsCredential(item),
               visibleCredentials.contains(where: { $0.id == item.id }) else {
@@ -229,21 +168,33 @@ extension AppModel {
         busy = true
         defer { busy = false }
         let key = SavedPasswordContext(accountID: item.id, epoch: epoch, inspection: inspection)
+        var failure: String?
         let result = await peek.show(key, current: {
             guard NSApp.isActive, window.isSheet, window.isKeyWindow, NSApp.keyWindow === window else { return false }
             return (try? self.requireViewer(item, epoch: epoch, inspection: inspection)) != nil
         }, authorize: {
-            try await self.authorize("显示 \(item.origin) 的登录密码")
+            do { try await self.authorizePasswords("显示 \(item.origin) 的登录密码") }
+            catch {
+                if error is Problem || error is VaultError { failure = error.localizedDescription }
+                throw error
+            }
         }, read: {
             do {
-                return try await Task.detached { [vault] in try vault.password(for: item.id) }.value
+                try self.requireVault(epoch)
+                let value = try await Task.detached { [vault] in try vault.password(for: item) }.value
+                try self.requireVault(epoch)
+                return value
             } catch VaultError.notFound {
                 throw self.closeStaleVault("该账号已变化，未显示密码。")
+            } catch {
+                if error is Problem || error is VaultError { failure = error.localizedDescription }
+                throw error
             }
         })
+        if result != nil, let failure { throw Problem(failure) }
         if result == .authorization { throw Problem("未完成身份验证，没有显示密码。") }
         if result == .invalidated { throw Problem("读取失败，请重新核对这个账号。") }
-        guard peek.password(for: key) != nil else { throw Problem("查看请求已过期。请回到此窗口重新验证。") }
+        guard peek.password(for: key) != nil else { throw Problem("查看请求已过期。请回到此窗口重新查看。") }
     }
 
     func editSecret(_ old: VaultItem?, origin: String, username: String, value: String, epoch: UUID) async throws {
@@ -253,33 +204,29 @@ extension AppModel {
         guard old != nil || !value.isEmpty else { throw Problem("请填写密码。") }
         busy = true
         defer { busy = false }
-        try await authorize(old == nil ? "将 \(normalized) 的密码存入钥匙串" : "更新 \(normalized) 的登录记录")
+        try await authorizePasswords(old == nil ? "在本机加密保存新密码" : "更新本机登录记录")
         try requireEditor(old, epoch: epoch)
-        let before = reminders
+        try requireVault(epoch)
         let completed = old == nil ? "已新增 1 个本机账号。" : "已更新 1 个本机账号。"
         let selected: VaultItem
         do {
-            selected = try await Task.detached { [vault, privateFile] in
-                var after = before
-                let item: VaultItem
-                if let old {
-                    let password = try value.isEmpty ? vault.password(for: old.id) : value
-                    try await self.requireEditor(old, epoch: epoch)
-                    item = try vault.update(id: old.id, origin: normalized, username: username, password: password)
-                    after.change(old, into: item)
-                } else {
-                    try await self.requireEditor(nil, epoch: epoch)
-                    item = try vault.add(origin: normalized, username: username, password: value)
-                    after.recreated(item)
+            selected = try await Task.detached { [vault] in
+                try vault.withLocalTransaction { view, index in
+                    if let old {
+                        guard try view.list().contains(where: { $0.id == old.id && $0.sourceKey == old.sourceKey })
+                        else { throw VaultError.notFound }
+                        let password = try value.isEmpty ? view.password(for: old) : value
+                        let item = try view.update(id: old.id, origin: normalized, username: username, password: password)
+                        index.change(old, into: item)
+                        return item
+                    }
+                    let item = try view.add(origin: normalized, username: username, password: value)
+                    index.recreated(item)
+                    return item
                 }
-                if after != before {
-                    do { try privateFile?.save(after) }
-                    catch { throw VaultChangeWarning(completed + " 未能确认回写清单已保存。") }
-                }
-                return item
             }.value
-        } catch let warning as VaultChangeWarning {
-            throw closeStaleVault(warning.message)
+        } catch is UnconfirmedVaultWrite {
+            throw closeStaleVault("保存结果未能确认，请勿重复提交。")
         } catch VaultError.notFound {
             throw closeStaleVault("原账号已变化，本次修改未写入。")
         }
@@ -293,12 +240,12 @@ extension AppModel {
                 vaultBrowserFilter = nil
             }
         }
-        log(.change, old == nil ? "已在钥匙串新增 1 个账号" : "已更新 1 个账号")
-        notice(old == nil ? "密码已存入这台 Mac 的钥匙串。" : "已更新本机记录。请核对浏览器中原有的账号。")
+        log(.change, old == nil ? "已在本机新增 1 个账号" : "已更新 1 个账号")
+        notice(old == nil ? "密码已在这台 Mac 上加密保存。" : "已更新本机记录。请核对浏览器中原有的账号。")
     }
 
     func deleteAccount(_ item: VaultItem) {
-        guard canPresent, page == .vault, !demo, containsCredential(item) else { return }
+        guard !legacyVault, canPresent, page == .vault, !demo, containsCredential(item) else { return }
         let epoch = lockEpoch
         let title = item.username.isEmpty ? item.origin : item.username
         confirmation = Confirmation(title: "从本机密码库删除“\(title)”？",
@@ -311,85 +258,92 @@ extension AppModel {
         busy = true
         defer { busy = false }
         do {
-            try await authorize("永久删除 \(item.origin) 的本机密码记录")
+            guard !legacyVault else { throw Problem("旧库仅供查阅，未执行删除。") }
+            try await authorizePasswords("永久删除所选本机密码记录")
             try requireVault(epoch)
             guard page == .vault, containsCredential(item) else { return }
-            let before = reminders
-            try await Task.detached { [vault, privateFile] in
-                var after = before
-                after.change(item, into: nil)
-                if after != before {
-                    do { try privateFile?.save(after) }
-                    catch { throw VaultChangeWarning("未能确认回写清单已保存，尚未删除账号。") }
-                }
-                do {
-                    try await self.requireVault(epoch)
-                    try vault.delete(id: item.id)
-                } catch {
-                    if after != before {
-                        do { try privateFile?.save(before) }
-                        catch { throw VaultChangeWarning("删除没有完成，也未能还原回写清单。") }
-                    }
-                    throw error
+            try await Task.detached { [vault] in
+                try vault.withLocalTransaction { view, index in
+                    guard try view.list().contains(where: { $0.id == item.id && $0.sourceKey == item.sourceKey })
+                    else { throw VaultError.notFound }
+                    try view.delete(id: item.id)
+                    index.change(item, into: nil)
                 }
             }.value
             clearPasteboard()
             try await reloadAfterChange(epoch: epoch, completed: "已永久删除 1 个本机账号。")
             log(.change, "已永久移除本机的 1 个账号")
             notice("本机密码已删除。浏览器内置密码库不会自动删除。")
-        } catch let warning as VaultChangeWarning {
-            _ = closeStaleVault(warning.message)
+        } catch is UnconfirmedVaultWrite {
+            _ = closeStaleVault("删除结果未能确认，请勿重复提交。")
         } catch VaultError.notFound {
             _ = closeStaleVault("原账号已变化，未执行删除。")
         } catch { if epoch == lockEpoch { self.error = error.localizedDescription } }
     }
 
-    func importPasswords(data: Data, preview: VaultImportReport, source: VaultBrowser, skipped: Set<String>,
-                         conflicts: [VaultImportRow]) async throws -> ImportSummary {
-        guard !busy, page == .vault, case .inbound(.password, _, _) = panel else { throw Problem("导入页面已关闭或暂不可用。") }
+    func importPasswords(file: URL, expected: TransferIdentity, preview: VaultImportReport, source: VaultBrowser,
+                         skipped: Set<String>, includeRemoved: Bool, choices: [String: Int],
+                         upgrade: Bool) async throws -> ImportSummary {
+        guard !busy, page == .vault, case .inbound(.password, _, _) = panel,
+              legacyVault == upgrade, (preview.accountsOnly || !upgrade), let original = credentials
+        else { throw Problem("导入页面已关闭或暂不可用。") }
         let epoch = lockEpoch
-        try requireVault(epoch)
+        try requireAccounts(epoch)
         busy = true
         defer { busy = false }
-        try await authorize("从你选择的 \(source.title) 文件导入密码" + (conflicts.isEmpty ? "" : "，采用 \(conflicts.count) 条指定的冲突记录"))
+        try await authorizePasswords(upgrade ? "以所选的 \(source.title) 文件建立新版加密库" :
+                                        "从所选的 \(source.title) 文件导入密码", upgrade: upgrade)
         try requireVault(epoch)
-        let metadata = reminders
+        guard page == .vault, case .inbound(.password, _, _) = panel, legacyVault == upgrade,
+              localPasswords.isUnlocked else { throw Problem("导入操作已过期。") }
         let summary: ImportSummary
         do {
-            summary = try await Task.detached(priority: .userInitiated) { [vault, privateFile] in
-                try await self.requireVault(epoch)
-                var updated = metadata
-                let report = try vault.importCSV(data, excluding: skipped, confirming: preview)
-                updated.imported(report, from: source)
-                var completed = Set<Int>()
-                if report.failed == 0 && !conflicts.isEmpty, (try? await self.requireVault(epoch)) != nil {
-                    let current = Dictionary(uniqueKeysWithValues: report.rows.map { ($0.id, $0) })
-                    let eligible = conflicts.filter { row in
-                        guard let now = current[row.id] else { return false }
-                        return now.canResolve && now.sourceKey == row.sourceKey && now.vaultID == row.vaultID
-                    }
-                    let applied = (try? vault.resolveConflicts(eligible, from: data, excluding: skipped)) ?? [:]
-                    updated.resolved(applied, from: source)
-                    completed = Set(applied.keys)
+            summary = try await Task.detached(priority: .userInitiated) { [vault, localPasswords] in
+                let data = try TransferFiles.read(file, limit: Vault.maxCSVBytes, expected: expected)
+                if upgrade {
+                    let plan = VaultUpgrade(legacy: original, preview: preview)
+                    let receipt = try plan.install(from: data, source: source, legacy: vault, into: localPasswords,
+                                                   excluding: skipped, choices: choices)
+                    return ImportSummary(report: receipt.report, resolvedIDs: receipt.resolved)
                 }
-                if updated != metadata {
-                    do { try privateFile?.save(updated) }
-                    catch {
-                        throw VaultChangeWarning("已新增 \(report.added) 个账号，采用 \(completed.count) 条冲突记录。未能确认来源清单已保存。")
+                return try vault.withLocalTransaction { view, index in
+                    guard skipped == (includeRemoved ? [] : index.excluded(for: source)) else {
+                        throw Problem("回写清单中有暂缓的旧账号。请返回并重新预览，尚未写入密码。")
                     }
+                    let selected = preview.rows.filter { row in
+                        row.canResolve && row.sourceKey.flatMap { choices[$0] } == row.id
+                    }
+                    guard selected.count == choices.count else { throw VaultError.invalidConflict }
+                    let report = try view.importCSV(data, excluding: skipped, confirming: preview)
+                    guard report.failed == 0 else { throw Problem("有账号无法保存，已撤销本次导入。") }
+                    index.imported(report, from: source)
+                    let applied = try view.resolveConflicts(selected, from: data, excluding: skipped)
+                    guard applied.count == choices.count else { throw VaultError.invalidConflict }
+                    index.resolved(applied, from: source)
+                    return ImportSummary(report: report, resolvedIDs: Set(applied.keys))
                 }
-                return ImportSummary(report: report, resolvedIDs: completed, resolutionFailures: conflicts.count - completed.count)
             }.value
-        } catch let warning as VaultChangeWarning { throw closeStaleVault(warning.message) }
-        if summary.report.added + summary.resolved > 0 { clearPasteboard() }
-        try await reloadAfterChange(epoch: epoch, completed: "已新增 \(summary.report.added) 个账号，采用 \(summary.resolved) 条冲突记录。")
-        log(.inbound, "从 \(source.title) 导入了 \(summary.report.added) 个账号，采用 \(summary.resolved) 条冲突记录")
+        } catch {
+            if error is UnconfirmedVaultWrite || (upgrade && localPasswords.exists) {
+                throw closeStaleVault("本机已存在新版库，导入结果需重新核对。请勿重复提交。")
+            }
+            throw error
+        }
+        if upgrade {
+            vault = Vault(localStore: localPasswords)
+            legacyVault = false
+        }
+        clearPasteboard()
+        let message = upgrade ? "新版加密库已建立，旧库保留。" :
+            "已新增 \(summary.report.added) 个账号，采用 \(summary.resolved) 条指定记录。"
+        try await reloadAfterChange(epoch: epoch, completed: message)
+        log(.inbound, "\(source.title) · " + message)
         return summary
     }
 
     func exportedPasswords(_ ids: Set<String>, target: VaultBrowser) async throws {
-        guard let credentials, fill == nil, !ids.isEmpty else {
-            let issue = Problem("明文 CSV 已写出，密码库已锁定。请核对并清理文件，手动核对目标浏览器。")
+        guard unlocked, !legacyVault, let credentials, fill == nil, !ids.isEmpty else {
+            let issue = Problem("明文 CSV 已写出，密码授权已结束。请核对并清理文件，手动核对目标浏览器。")
             error = issue.description
             throw issue
         }
@@ -409,7 +363,17 @@ extension AppModel {
     private func updatePrivate(_ next: PrivateIndex) async throws {
         let epoch = lockEpoch
         try requireVault(epoch)
-        try await Task.detached { [privateFile] in try privateFile?.save(next) }.value
+        guard !legacyVault, indexReady else { throw Problem("旧库仅供查阅。") }
+        do {
+            try await Task.detached { [vault, reminders] in
+                try vault.withLocalTransaction { _, index in
+                    guard index == reminders else { throw Problem("回写清单已变化，请重新核对。") }
+                    index = next
+                }
+            }.value
+        } catch is UnconfirmedVaultWrite {
+            throw closeStaleVault("回写清单的保存结果未能确认。")
+        }
         try requireVault(epoch)
         reminders = next
     }
@@ -444,11 +408,11 @@ extension AppModel {
         selection = []
         search = ""
         vaultBrowserFilter = nil
-        originFilter = unlocked ? request.origin : ""
+        originFilter = accountsReady ? request.origin : ""
         request.session.result(request.request, "已取消填入。")
     }
 
-    private func cancelInvalidFill() {
+    func cancelInvalidFill() {
         if let fill, !isCurrent(fill) { cancelFill() }
     }
 
@@ -464,7 +428,21 @@ extension AppModel {
                 guard epoch == lockEpoch, isCurrent(request), containsCredential(item) else { return }
                 try await authorize("向 \(request.session.side.title) 的 \(request.origin) 填入所选账号", filling: request)
                 guard epoch == lockEpoch, isCurrent(request), containsCredential(item) else { return }
-                let secret = try await Task.detached { [vault] in try vault.password(for: item.id) }.value
+                // A browser fill always requires explicit fresh consent. It
+                // does not start or extend the ten-minute display session.
+                let temporary = !legacyVault && !localPasswords.isUnlocked
+                defer { if temporary { localPasswords.lock() } }
+                if temporary {
+                    let task = Task.detached(priority: .userInitiated) { [localPasswords] in
+                        try localPasswords.unlock(until: .now.advanced(by: .seconds(110)))
+                        return PrivateIndex()
+                    }
+                    preparingVault = task
+                    defer { if preparingVault == task { preparingVault = nil } }
+                    _ = try await task.value
+                }
+                guard epoch == lockEpoch, isCurrent(request), containsCredential(item) else { return }
+                let secret = try await Task.detached { [vault] in try vault.password(for: item) }.value
                 guard epoch == lockEpoch, isCurrent(request), containsCredential(item) else { return }
                 try request.session.fill(request.request, item: item, password: secret)
                 fill = nil

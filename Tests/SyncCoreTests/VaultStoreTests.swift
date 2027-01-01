@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Security
 import XCTest
 @testable import SyncCore
@@ -7,20 +8,34 @@ import XCTest
 private final class VaultSecurityFixture {
     typealias Fields = VaultSecurity.Fields
     var records: [String: Fields] = [:]
+    var metadataQueries = 0
     var secretQueries: [String] = []
-    var contextSecretQueries = 0
-    var authenticationContextIDs: Set<ObjectIdentifier> = []
+    // Retain the contexts so different instances cannot reuse the same address.
+    var authenticationContexts: [LAContext] = []
     var insertCount = 0
     var updateCount = 0
     var deleteCount = 0
-    var readFailure: OSStatus?
+    var readFailures: [Int: OSStatus] = [:]
     var insertFailures: [Int: OSStatus] = [:]
+    var updateFailures: [Int: OSStatus] = [:]
     var duplicateMetadata = false
     var corruptMetadata = false
 
     func makeVault() -> Vault {
         let adapter = VaultSecurity(copy: copy, add: add, update: update, delete: delete)
         return Vault(store: KeychainVaultStore(security: adapter))
+    }
+
+    func checkReadOnlyBatch(readCount: Int, initialInserts: Int,
+                            file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(secretQueries.count, readCount, file: file, line: line)
+        XCTAssertEqual(Set(secretQueries).count, readCount, file: file, line: line)
+        XCTAssertEqual(authenticationContexts.count, readCount, file: file, line: line)
+        let context = try XCTUnwrap(authenticationContexts.first, file: file, line: line)
+        XCTAssertTrue(authenticationContexts.allSatisfy { $0 === context }, file: file, line: line)
+        XCTAssertEqual(insertCount, initialInserts, file: file, line: line)
+        XCTAssertEqual(updateCount, 0, file: file, line: line)
+        XCTAssertEqual(deleteCount, 0, file: file, line: line)
     }
 
     private func checkScope(_ query: Fields, single: Bool) {
@@ -43,8 +58,10 @@ private final class VaultSecurityFixture {
 
     private func copy(_ query: Fields) -> (OSStatus, Any?) {
         if query[kSecReturnAttributes as String] as? Bool == true {
+            metadataQueries += 1
             checkScope(query, single: false)
             XCTAssertEqual(query[kSecMatchLimit as String] as? String, kSecMatchLimitAll as String)
+            XCTAssertNotEqual(query[kSecReturnData as String] as? Bool, true)
             guard !records.isEmpty else { return (errSecItemNotFound, nil) }
             var rows = records.values.map { $0.filter { $0.key != kSecValueData as String } }
             if duplicateMetadata { rows.append(rows[0]) }
@@ -54,13 +71,13 @@ private final class VaultSecurityFixture {
         checkScope(query, single: true)
         XCTAssertEqual(query[kSecReturnData as String] as? Bool, true)
         XCTAssertEqual(query[kSecMatchLimit as String] as? String, kSecMatchLimitOne as String)
-        if let context = query[kSecUseAuthenticationContext as String] as? NSObject {
-            contextSecretQueries += 1
-            authenticationContextIDs.insert(ObjectIdentifier(context))
+        if let context = query[kSecUseAuthenticationContext as String] as? LAContext {
+            authenticationContexts.append(context)
         }
-        guard let key = match(query) else { return (errSecItemNotFound, nil) }
+        guard let key = query[kSecAttrAccount as String] as? String else { return (errSecParam, nil) }
         secretQueries.append(key)
-        if let readFailure { return (readFailure, nil) }
+        guard match(query) != nil else { return (errSecItemNotFound, nil) }
+        if let status = readFailures[secretQueries.count] { return (status, nil) }
         return (errSecSuccess, records[key]?[kSecValueData as String])
     }
 
@@ -77,6 +94,7 @@ private final class VaultSecurityFixture {
     private func update(_ query: Fields, _ attributes: Fields) -> OSStatus {
         checkScope(query, single: true)
         updateCount += 1
+        if let status = updateFailures[updateCount] { return status }
         guard let old = match(query), let new = attributes[kSecAttrAccount as String] as? String,
               let previous = records[old] else { return errSecItemNotFound }
         guard old == new || records[new] == nil else { return errSecDuplicateItem }
@@ -100,7 +118,7 @@ final class VaultStoreTests: XCTestCase {
         let vault = fixture.makeVault()
         let item = try vault.add(origin: "https://site.test", username: "user", password: "synthetic")
         let data = Data("url,username,password\nhttps://site.test,user,synthetic\nhttps://site.test,user,other".utf8)
-        fixture.readFailure = errSecUserCanceled
+        fixture.readFailures[1] = errSecUserCanceled
         let report = try vault.importCSV(data, excluding: [item.sourceKey])
         XCTAssertEqual(report.held, 2)
         XCTAssertEqual(report.conflicts, 0)
@@ -159,23 +177,114 @@ final class VaultStoreTests: XCTestCase {
         let existing = try vault.add(origin: "https://one.test", username: "a", password: "original")
         try vault.add(origin: "https://unrelated.test", username: "b", password: "untouched")
         let data = Data("url,username,password\nhttps://new.test,c,eligible\nhttps://one.test,a,original\n".utf8)
-        fixture.readFailure = errSecUserCanceled
+        fixture.readFailures[1] = errSecUserCanceled
         XCTAssertThrowsError(try vault.importCSV(data)) {
             XCTAssertEqual($0 as? VaultError, .keychain(errSecUserCanceled))
         }
         XCTAssertEqual(fixture.secretQueries, [existing.account])
-        XCTAssertEqual(fixture.contextSecretQueries, 1)
+        XCTAssertEqual(fixture.authenticationContexts.count, 1)
         XCTAssertEqual(fixture.insertCount, 2)
         XCTAssertEqual(try vault.list().count, 2)
-        fixture.readFailure = nil
-        fixture.authenticationContextIDs.removeAll()
         let preview = try vault.previewCSV(data)
         XCTAssertEqual(preview.added, 1)
         XCTAssertEqual(preview.duplicates, 1)
         XCTAssertEqual(fixture.insertCount, 2)
         XCTAssertEqual(fixture.secretQueries, [existing.account, existing.account])
-        XCTAssertEqual(fixture.contextSecretQueries, 2)
-        XCTAssertEqual(fixture.authenticationContextIDs.count, 1)
+        XCTAssertEqual(fixture.authenticationContexts.count, 2)
+        XCTAssertFalse(fixture.authenticationContexts.first === fixture.authenticationContexts.last)
+    }
+
+    private func overlappingCSV(in vault: Vault, count: Int,
+                                includeConflicts: Bool = true) throws -> (data: Data, accounts: Set<String>) {
+        var rows = ["url,username,password", "https://new.test,new,eligible"]
+        var accounts = Set<String>()
+        for index in 0..<count {
+            let item = try vault.add(origin: "https://site.test", username: "user-\(index)", password: "saved-\(index)")
+            accounts.insert(item.account)
+            rows.append("\(item.origin),\(item.username),saved-\(index)")
+            if includeConflicts { rows.append("\(item.origin)/login,\(item.username),changed-\(index)") }
+        }
+        return (Data(rows.joined(separator: "\n").utf8), accounts)
+    }
+
+    func testCSVPreviewReadsEachOverlapOnceWithOneAuthenticationContext() throws {
+        let fixture = VaultSecurityFixture()
+        let vault = fixture.makeVault()
+        try vault.add(origin: "https://unrelated.test", username: "other", password: "untouched")
+        let overlapCount = 400
+        let batch = try overlappingCSV(in: vault, count: overlapCount)
+        let initialInserts = fixture.insertCount
+
+        let preview = try vault.previewCSV(batch.data)
+
+        XCTAssertEqual(preview.total, 2 * overlapCount + 1)
+        XCTAssertEqual(preview.added, 1)
+        XCTAssertEqual(preview.duplicates, overlapCount)
+        XCTAssertEqual(preview.conflicts, overlapCount)
+        XCTAssertEqual(Set(fixture.secretQueries), batch.accounts)
+        try fixture.checkReadOnlyBatch(readCount: overlapCount, initialInserts: initialInserts)
+    }
+
+    func testCSVPreviewAndImportStopOnMidBatchCancellationBeforeWriting() throws {
+        for commit in [false, true] {
+            let fixture = VaultSecurityFixture()
+            let vault = fixture.makeVault()
+            let batch = try overlappingCSV(in: vault, count: 8)
+            let initialInserts = fixture.insertCount
+            fixture.readFailures[3] = errSecUserCanceled
+
+            XCTAssertThrowsError(try (commit ? vault.importCSV(batch.data) : vault.previewCSV(batch.data))) {
+                XCTAssertEqual($0 as? VaultError, .keychain(errSecUserCanceled))
+            }
+
+            try fixture.checkReadOnlyBatch(readCount: 3, initialInserts: initialInserts)
+        }
+    }
+
+    func testAccountPreviewAndConfirmationNeverRequestSavedPasswords() throws {
+        let fixture = VaultSecurityFixture()
+        let vault = fixture.makeVault()
+        let count = 400
+        let batch = try overlappingCSV(in: vault, count: count, includeConflicts: false)
+        fixture.readFailures[1] = errSecUserCanceled
+
+        let preview = try vault.previewAccountsCSV(batch.data)
+        XCTAssertEqual(fixture.metadataQueries, 1)
+        XCTAssertEqual(preview.existing, count)
+        XCTAssertEqual(preview.duplicates, 0)
+        XCTAssertEqual(Set(preview.rows.filter(\.canResolve).compactMap(\.sourceKey)), batch.accounts)
+        XCTAssertEqual(fixture.insertCount, count)
+        XCTAssertEqual(fixture.updateCount, 0)
+
+        let receipt = try vault.importCSV(batch.data, confirming: preview)
+        XCTAssertEqual(fixture.metadataQueries, 2)
+        XCTAssertEqual(receipt.existing, count)
+        XCTAssertEqual(receipt.added, 1)
+        XCTAssertEqual(fixture.insertCount, count + 1)
+        XCTAssertEqual(fixture.updateCount, 0)
+        XCTAssertEqual(fixture.deleteCount, 0)
+        XCTAssertTrue(fixture.secretQueries.isEmpty)
+        XCTAssertTrue(fixture.authenticationContexts.isEmpty)
+    }
+
+    func testAccountPreviewSelectionStopsAfterDeniedWriteWithoutReadingSecrets() throws {
+        let fixture = VaultSecurityFixture()
+        let vault = fixture.makeVault()
+        let batch = try overlappingCSV(in: vault, count: 4, includeConflicts: false)
+        let preview = try vault.previewAccountsCSV(batch.data)
+        let selected = preview.rows.filter(\.canResolve)
+        let first = try XCTUnwrap(selected.first)
+        XCTAssertEqual(try vault.previewConflictPassword(first, from: batch.data, confirming: preview), "saved-0")
+        fixture.updateFailures[2] = errSecUserCanceled
+
+        let result = try vault.resolveConflicts(selected, from: batch.data)
+
+        XCTAssertEqual(Set(result.keys), [first.id])
+        XCTAssertEqual(fixture.updateCount, 2)
+        XCTAssertEqual(fixture.insertCount, 4)
+        XCTAssertEqual(fixture.deleteCount, 0)
+        XCTAssertTrue(fixture.secretQueries.isEmpty)
+        XCTAssertTrue(fixture.authenticationContexts.isEmpty)
     }
 
     func testCSVWithNoOverlappingAccountsDoesNotReadSecrets() throws {
@@ -187,7 +296,7 @@ final class VaultStoreTests: XCTestCase {
         let report = try vault.previewCSV(data)
 
         XCTAssertEqual(report.added, 1)
-        XCTAssertEqual(fixture.contextSecretQueries, 0)
+        XCTAssertTrue(fixture.authenticationContexts.isEmpty)
         XCTAssertTrue(fixture.secretQueries.isEmpty)
     }
 

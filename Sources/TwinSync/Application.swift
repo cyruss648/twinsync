@@ -30,7 +30,7 @@ struct TwinSyncApp: App {
             }
             CommandGroup(replacing: .newItem) {
                 Button(model.page == .vault ? "新增密码" : "新增书签") { model.newItem() }
-                    .keyboardShortcut("n").disabled(!model.canPresent || (model.page == .vault && !model.unlocked))
+                    .keyboardShortcut("n").disabled(!model.canPresent || (model.page == .vault && (!model.accountsReady || model.legacyVault)))
                 Button("新建文件夹") { model.newItem(folder: true) }.keyboardShortcut("n", modifiers: [.command, .shift])
                     .disabled(model.page != .books || !model.canPresent)
                 Divider()
@@ -45,7 +45,7 @@ struct TwinSyncApp: App {
                 Button("密码库") { model.go(.vault) }.keyboardShortcut("2").disabled(!model.canNavigate)
                 Button("回写清单") { model.go(.review) }.keyboardShortcut("3").disabled(!model.canNavigate)
                 Divider()
-                Button("锁定密码库") { model.lock() }.keyboardShortcut("l").disabled(!model.unlocked)
+                Button("结束密码授权") { model.lock() }.keyboardShortcut("l").disabled(!model.unlocked)
             }
             CommandGroup(replacing: .help) {
                 Button("双栖使用指南") { model.panel = .guide }.keyboardShortcut("/", modifiers: .command).disabled(!model.canPresent)
@@ -114,9 +114,6 @@ struct MainWindow: View {
         .onReceive(Timer.publish(every: 4, on: .main, in: .common).autoconnect()) { _ in
             model.checkTimeout()
             model.extensions.tick()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            if model.page == .vault { model.touch() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
             if let window = notification.object as? NSWindow, window.contentView?.window?.canBecomeMain == true,
@@ -237,10 +234,10 @@ struct SideRail: View {
                 Glyph(name: model.unlocked ? "lock.open.fill" : "lock.shield.fill", tint: .ocean, size: 31)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(model.demo ? "仅示例数据" : "本机存储").font(.system(size: 12, weight: .medium)).lineLimit(1)
-                    Text(model.unlocked ? "密码库已解锁" : "密码库已锁定").font(.system(size: 11)).foregroundStyle(Color.quiet)
+                    Text(model.unlocked ? "密码访问已授权" : "密码已隐藏").font(.system(size: 11)).foregroundStyle(Color.quiet)
                 }
                 Spacer()
-                if model.unlocked { IconButton(title: "锁定密码库", symbol: "lock.fill") { model.lock() } }
+                if model.unlocked { IconButton(title: "结束密码授权", symbol: "lock.fill") { model.lock() } }
             }.padding(.horizontal, 17).padding(.bottom, 19)
         }.frame(maxHeight: .infinity).background(Color.rail.ignoresSafeArea())
     }
@@ -290,12 +287,12 @@ struct WorkspaceHeader: View {
             if model.busy { ProgressView().controlSize(.small) }
             Spacer(minLength: 4)
             if (model.page == .books || model.page == .vault) && model.fill == nil {
-                if model.page == .books || model.unlocked {
+                if model.page == .books || model.accountsReady {
                     HStack(spacing: 7) {
                         Image(systemName: "magnifyingglass").foregroundStyle(Color.quiet)
                         TextField(model.page == .books ? "搜索书签或网址" : "搜索网站或账号", text: $model.search)
                             .textFieldStyle(.plain).font(.system(size: 13)).focused($focused)
-                            .onChange(of: model.search) { _, _ in model.selection = []; model.touch() }
+                            .onChange(of: model.search) { _, _ in model.selection = [] }
                         if !model.search.isEmpty {
                             Button { model.search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Color.quiet) }.buttonStyle(.plain)
                         } else {
@@ -313,7 +310,7 @@ struct WorkspaceHeader: View {
                     .buttonStyle(.secondaryAction).disabled(model.demo || !model.canPresent || !model.hasExportableItems)
                     .help("送到浏览器前会先备份目标书签与密码")
                 Button { model.newItem() } label: { Label(model.page == .books ? "新建书签" : "添加密码", systemImage: "plus") }
-                    .buttonStyle(.primary).disabled(!model.canPresent || model.page == .vault && !model.unlocked)
+                    .buttonStyle(.primary).disabled(!model.canPresent || model.page == .vault && (!model.accountsReady || model.legacyVault))
             } else if model.page == .updates {
                 Text("当前版本 \(model.updates.currentVersion)").note()
             } else if model.page == .history {

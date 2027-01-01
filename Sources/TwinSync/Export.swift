@@ -2,6 +2,26 @@ import SwiftUI
 import AppKit
 import SyncCore
 
+@MainActor
+extension AppModel {
+    /// Check the selection even before asking for access. Once a backup has
+    /// started, a replacement grant must never revive its comparison or consent.
+    func requirePasswordExport(_ epoch: UUID, selection: Set<String>, grant: PublicationGuard? = nil) throws {
+        try requireAccounts(epoch)
+        guard !legacyVault, vault !== legacySource else {
+            throw Problem("旧库仅供查阅，请先建立新版加密库再导出密码。")
+        }
+        guard page == .vault, case .outbound(.password, _, _) = panel, !selection.isEmpty,
+              let credentials, selection.isSubset(of: Set(credentials.map(\.id))) else {
+            throw Problem("导出范围已变化，请重新选择账号。")
+        }
+        if let grant {
+            try requireVault(epoch)
+            guard grant === passwordPublication else { throw Problem("密码授权已变化，请重新核对并备份。") }
+        }
+    }
+}
+
 struct TransferDone: View {
     let target: VaultBrowser
     let asset: Asset
@@ -67,6 +87,7 @@ struct ExportSheet: View {
     @State private var comparison: ExportComparison?
     @State private var selectedBooks: Snapshot?
     @State private var selectedPasswords = Set<String>()
+    @State private var passwordSession: (epoch: UUID, grant: PublicationGuard)?
     @State private var onlyNew = true
     @State private var includeUnchanged = false
     @State private var changedAccounts = Set<String>()
@@ -85,8 +106,13 @@ struct ExportSheet: View {
                                             replacements: changedAccounts)
     }
     var canWrite: Bool {
-        guard comparison != nil, let ticket, ticket.available, !writing, !model.busy else { return false }
-        return asset == .book ? bookSet?.items.isEmpty == false : !accountIDs.isEmpty && plain && model.unlocked
+        guard comparison != nil, let ticket, ticket.available, ticket.backup.target == target,
+              !writing, !model.busy else { return false }
+        if asset == .book { return ticket.backup.purpose == .bookmarks && bookSet?.items.isEmpty == false }
+        guard let passwordSession else { return false }
+        return ticket.backup.purpose == .passwords && passwordSession.epoch == model.lockEpoch
+            && passwordSession.grant === model.passwordPublication && model.unlocked && !model.legacyVault
+            && model.accountsReady && !accountIDs.isEmpty && plain
     }
 
     var body: some View {
@@ -94,18 +120,29 @@ struct ExportSheet: View {
             if !files.isEmpty, let ticket {
                 TransferDone(target: target, asset: asset, files: files, backup: ticket.backup, problem: problem)
             } else if backingUp {
-                BackupStep(model: model, target: target, purpose: asset == .book ? .bookmarks : .passwords) {
+                BackupStep(model: model, target: target, purpose: asset == .book ? .bookmarks : .passwords,
+                           passwordSelection: asset == .password ? selectedPasswords : nil) {
                     backingUp = false
                 } complete: { ticket in
                     self.ticket = ticket
                     backingUp = false
-                    compare(ticket)
+                    if asset == .password {
+                        passwordSession = (model.lockEpoch, model.passwordPublication)
+                        comparison = ticket.passwordComparison
+                        if comparison == nil { problem = "密码差异未能核对，请重新备份。" }
+                    } else { compareBookmarks(ticket) }
                 }
             } else if let ticket {
                 finalStep(ticket)
             } else { selectionStep }
         }.padding(25).frame(width: 650, height: 634)
             .interactiveDismissDisabled(writing || model.busy)
+            .onChange(of: model.passwordDeadline) { old, next in
+                guard asset == .password, old != nil, next == nil, files.isEmpty,
+                      passwordSession != nil, !writing else { return }
+                reset()
+                problem = "密码授权已结束。原备份保留，请重新核对目标并备份后再导出。"
+            }
     }
     var selectionStep: some View {
         VStack(alignment: .leading, spacing: 19) {
@@ -190,13 +227,13 @@ struct ExportSheet: View {
                 Button("重新备份") { reset(); backingUp = true }.buttonStyle(.lightAction)
                 Spacer()
                 if writing { ProgressView().controlSize(.small) }
-                Button(asset == .book ? "保存 HTML…" : "验证身份并保存 CSV…") { save(token) }
+                Button(asset == .book ? "保存 HTML…" : "保存明文 CSV…") { save(token) }
                     .buttonStyle(.primary).disabled(!canWrite)
             }
         }.disabled(writing)
             .onChange(of: onlyNew) { _, _ in plain = false }
-            .onChange(of: includeUnchanged) { _, _ in plain = false; model.touch() }
-            .onChange(of: changedAccounts) { _, _ in plain = false; model.touch() }
+            .onChange(of: includeUnchanged) { _, _ in plain = false }
+            .onChange(of: changedAccounts) { _, _ in plain = false }
     }
     @ViewBuilder private func conflictRows(_ ids: Set<String>) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -225,6 +262,7 @@ struct ExportSheet: View {
     }
     func reset() {
         ticket = nil
+        passwordSession = nil
         problem = nil
         comparison = nil
         changedAccounts.removeAll()
@@ -237,44 +275,51 @@ struct ExportSheet: View {
             if asset == .book {
                 selectedBooks = try model.index.selection(chosen, includeDescendants: !filtered)
             } else {
-                let all = Set((model.credentials ?? []).map(\.id))
-                let selected = chosen ?? all
-                guard !selected.isEmpty && selected.isSubset(of: all) else { throw Problem("请选择需要导出的账号。") }
+                let selected = chosen ?? Set((model.credentials ?? []).map(\.id))
+                try model.requirePasswordExport(model.lockEpoch, selection: selected)
                 selectedPasswords = selected
             }
             problem = nil
             backingUp = true
         } catch { problem = error.localizedDescription }
     }
-    func compare(_ token: BackupTicket) {
-        guard let directory = model.store?.directory else { return }
+    func compareBookmarks(_ token: BackupTicket) {
+        guard let directory = model.store?.directory, let books = selectedBooks else { return }
         writing = true
         Task {
             defer { writing = false }
             do {
-                let books = selectedBooks, ids = selectedPasswords, vault = model.vault
                 let generation = model.lockEpoch
                 let data = try await Task.detached(priority: .userInitiated) {
                     let target = try BrowserBackupStore(directory: directory).read(token.backup.id)
-                    if let books { return try ExportComparison.bookmarks(books, backup: target) }
-                    return try ExportComparison.passwords(ids, vault: vault, backup: target)
+                    return try ExportComparison.bookmarks(books, backup: target)
                 }.value
-                guard generation == model.lockEpoch else { return }
+                guard generation == model.lockEpoch, ticket === token else { return }
                 comparison = data
-                model.touch()
             } catch { problem = error.localizedDescription }
         }
     }
+    private func requirePasswordSave(_ token: BackupTicket, browser: VaultBrowser,
+                                     ids: Set<String>, epoch: UUID) throws -> PublicationGuard {
+        guard let passwordSession, passwordSession.epoch == epoch, ticket === token, token.available,
+              token.backup.target == browser, token.backup.purpose == .passwords, target == browser,
+              plain, !ids.isEmpty, ids == accountIDs else {
+            throw Problem("目标、备份或明文导出范围已变化，请重新核对。")
+        }
+        try model.requirePasswordExport(epoch, selection: selectedPasswords, grant: passwordSession.grant)
+        return passwordSession.grant
+    }
     func save(_ token: BackupTicket) {
         let generation = model.lockEpoch
-        guard canWrite, let path = Pick.destination(asset, target: target), generation == model.lockEpoch,
-              canWrite, case .outbound = model.panel else { return }
+        let browser = target, ids = accountIDs
+        guard canWrite, ticket === token, let path = Pick.destination(asset, target: browser),
+              generation == model.lockEpoch, ticket === token, browser == target, ids == accountIDs,
+              canWrite, case let .outbound(requested, _, _) = model.panel, requested == asset else { return }
         writing = true
         model.busy = true
         Task {
             defer { writing = false; model.busy = false }
             do {
-                let browser = target
                 if asset == .book, let books = bookSet {
                     let permission = model.publication
                     try await Task.detached(priority: .userInitiated) {
@@ -285,15 +330,17 @@ struct ExportSheet: View {
                     try model.change(.outbound, "为 \(browser.title) 生成 \(books.items.count) 项书签和文件夹，待浏览器导入") {
                         $0.noteExport(Set(books.items.map(\.id)), target: browser)
                     }
-                } else if asset == .password, model.unlocked, plain {
-                    let ids = accountIDs, vault = model.vault
-                    try await model.authorize("导出 \(ids.count) 条明文密码，供 \(browser.title) 导入")
-                    let epoch = model.lockEpoch
+                } else if asset == .password {
+                    // Backing up the target already started this fixed window.
+                    // Never renew it from a save panel left open past expiry.
+                    let permission = try requirePasswordSave(token, browser: browser, ids: ids, epoch: generation)
+                    let vault = Vault(localStore: model.localPasswords)
                     let batches = try await Task.detached(priority: .userInitiated) {
                         try vault.exportCSVBatches(for: browser, ids: ids)
                     }.value
-                    guard model.unlocked, model.lockEpoch == epoch else { throw Problem("密码库已锁定。") }
-                    let permission = model.publication
+                    guard try requirePasswordSave(token, browser: browser, ids: ids, epoch: generation) === permission else {
+                        throw Problem("密码授权已变化，请重新核对并备份。")
+                    }
                     files = try await Task.detached(priority: .userInitiated) {
                         try token.exportPasswords(batches, for: browser, to: path, authorization: permission)
                     }.value

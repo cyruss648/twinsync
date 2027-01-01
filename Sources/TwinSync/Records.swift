@@ -24,7 +24,7 @@ struct ReviewPage: View {
             HStack(spacing: 14) {
                 Picker("内容", selection: $kind) {
                     Text("书签 \(model.state.catalogue.reviews.count)").tag(Asset.book)
-                    Text(model.unlocked ? "密码 \(model.reminders.tasks.count)" : "密码").tag(Asset.password).disabled(model.demo)
+                    Text(model.indexReady ? "密码 \(model.reminders.tasks.count)" : "密码").tag(Asset.password).disabled(model.demo)
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 188)
                 Picker("浏览器", selection: $target) {
                     Text("全部浏览器").tag(nil as VaultBrowser?)
@@ -35,9 +35,9 @@ struct ReviewPage: View {
                     TextField(kind == .book ? "筛选标题或网址" : "筛选网站或账号", text: $query).field().frame(width: 185)
                 }
             }
-            if kind == .password && !model.unlocked {
-                EmptyNote(icon: "lock.fill", title: "解锁后核对密码", message: "账号标识仅在解锁后显示。这里不会显示密码内容。")
-                HStack { Spacer(); Button("解锁密码库") { Task { _ = await model.unlock() } }.buttonStyle(.primary).disabled(!model.writable); Spacer() }
+            if kind == .password && !model.indexReady {
+                EmptyNote(icon: "lock.fill", title: "核对加密的回写清单", message: "账号可直接在密码库查看。回写清单与密码共用 10 分钟验证。")
+                HStack { Spacer(); Button("查看回写清单") { Task { await model.openPasswordReviews() } }.buttonStyle(.primary).disabled(!model.writable); Spacer() }
                 Spacer(minLength: 80)
             } else if displayed.isEmpty {
                 EmptyNote(icon: "checkmark.circle", title: "没有待核对的项目", message: "修改或删除有浏览器来源、导出目标的记录后，会在这里列出旧项。")
@@ -52,7 +52,6 @@ struct ReviewPage: View {
             }
         }.padding(.horizontal, 28).padding(.bottom, 24)
             .onChange(of: kind) { _, _ in query = "" }
-            .onChange(of: query) { _, _ in if kind == .password { model.touch() } }
             .onChange(of: model.unlocked) { _, _ in query = "" }
     }
 }
@@ -516,7 +515,7 @@ struct GuideSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     item("1", "从来源浏览器导出", "在 Chrome 书签管理器导出 HTML。密码管理工具的设置中可以下载 CSV。确认当前个人资料，完成浏览器要求的验证。")
-                    item("2", "导入资料库并整理", "在书签或密码库点「导入」，选择 Chrome。密码冲突时点「查看此行密码」逐条核对，每个账号只选一条。已导入的密码可在密码库点眼睛查看，验证后显示 15 秒。")
+                    item("2", "导入资料库并整理", "在书签或密码库点「导入」，选择 Chrome。搜索账号和预览无需验证。点眼睛或「查看此行密码」验证后，查看、复制和导出共用 10 分钟授权，每条密码显示 15 秒。旧版用户请用覆盖所有账号的 CSV 建立新版库。")
                     item("3", "选择目标并备份两类数据", "在双栖点「导出」，选择 Zen，核对范围。每次写回前都要从同一个目标配置重新导出完整书签 HTML 和密码 CSV。仅当某一类确实为空时才能声明为空。双栖会加密保存并回读校验。")
                     item("4", "在目标浏览器导入并核对", "默认只生成目标缺少的项目。到 Zen 的「管理书签」或 about:logins 手动导入。文件导入未必会覆盖或移除旧项，到「回写清单」展开各版本，逐个核对后手动处理。")
                     item("5", "需要找回旧版本时", "打开「活动与备份」，验证身份，按配置、用途、编号和日期选「取出原件」。先备份当前两类数据，再取出旧文件。恢复时仍需在目标浏览器导入并核对。")

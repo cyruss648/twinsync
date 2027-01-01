@@ -5,19 +5,32 @@ import Foundation
 /// consumes the ticket too. The next operation requires a new capture.
 public final class BackupTicket: @unchecked Sendable {
     public let backup: BrowserBackup
-    private let store: BrowserBackupStore
+    public let passwordComparison: ExportComparison?
+    private enum Verification {
+        case archive(BrowserBackupStore)
+        case passwords(BrowserBackupStore.PasswordProof)
+    }
+    private let verification: Verification
     private let directSnapshot: Snapshot?
     private let lock = NSLock()
     private var used = false
     public var available: Bool { lock.withLock { !used } }
-    private init(backup: BrowserBackup, store: BrowserBackupStore, directSnapshot: Snapshot?) {
+    private init(backup: BrowserBackup, verification: Verification, directSnapshot: Snapshot?,
+                 passwordComparison: ExportComparison? = nil) {
         self.backup = backup
-        self.store = store
+        self.verification = verification
         self.directSnapshot = directSnapshot
+        self.passwordComparison = passwordComparison
     }
     public static func prepare(_ store: BrowserBackupStore, target: VaultBrowser, profile: String?,
                                purpose: BrowserBackupPurpose, bookmarks: BrowserBackupInput,
-                               passwords: BrowserBackupInput, directSnapshot: Snapshot? = nil) throws -> BackupTicket {
+                               passwords: BrowserBackupInput, directSnapshot: Snapshot? = nil,
+                               passwordSelection: (ids: Set<String>, store: LocalVaultStore)? = nil) throws -> BackupTicket {
+        if let passwordSelection {
+            guard purpose == .passwords, !passwordSelection.ids.isEmpty, passwordSelection.store.isUnlocked else {
+                throw Problem("请先验证密码访问权限并选择需要导出的账号。")
+            }
+        }
         if purpose == .direct {
             guard let directSnapshot, let profile, UUID(uuidString: profile) != nil,
                   target == .chrome || target == .zen else { throw Problem("缺少直连配置的完整编号或当前快照。") }
@@ -25,9 +38,27 @@ public final class BackupTicket: @unchecked Sendable {
         } else if directSnapshot != nil {
             throw Problem("直连快照与当前操作不匹配。")
         }
-        let backup = try store.create(target: target, profile: profile, purpose: purpose,
-                                      bookmarks: bookmarks, passwords: passwords)
-        return BackupTicket(backup: backup, store: store, directSnapshot: directSnapshot)
+        let verified = try store.createVerified(target: target, profile: profile, purpose: purpose,
+                                                bookmarks: bookmarks, passwords: passwords)
+        let backup = verified.contents.metadata
+        guard let proof = verified.proof else {
+            return BackupTicket(backup: backup, verification: .archive(store), directSnapshot: directSnapshot)
+        }
+        // Compare only the originals just authenticated and read back. The
+        // ticket keeps the result (counts and IDs), never the local vault.
+        let comparison = try passwordSelection.map { selection in
+            do {
+                guard selection.store.isUnlocked else { throw Problem("密码授权已到期。") }
+                let result = try ExportComparison.passwords(selection.ids, vault: Vault(localStore: selection.store),
+                                                            backup: verified.contents)
+                guard selection.store.isUnlocked else { throw Problem("密码授权已到期。") }
+                return result
+            } catch {
+                throw Problem("加密备份已保留，未放行本次导出。" + error.localizedDescription)
+            }
+        }
+        return BackupTicket(backup: backup, verification: .passwords(proof), directSnapshot: nil,
+                            passwordComparison: comparison)
     }
     private func consume(target: VaultBrowser, purpose: BrowserBackupPurpose) throws {
         try lock.withLock {
@@ -37,8 +68,13 @@ public final class BackupTicket: @unchecked Sendable {
             used = true
         }
         // Don't hold the UI's availability lock during Keychain or disk access.
-        guard try store.read(backup.id).metadata == backup else {
-            throw Problem("备份无法验证，已取消写回。")
+        switch verification {
+        case .passwords(let proof):
+            try proof.verify(backup)
+        case .archive(let store):
+            guard try store.read(backup.id).metadata == backup else {
+                throw Problem("备份无法验证，已取消写回。")
+            }
         }
     }
     public func consumeDirect(side: Side, instance: String, expected: Snapshot) throws {
@@ -59,7 +95,8 @@ public final class BackupTicket: @unchecked Sendable {
         return try TransferFiles.writeCSV(files, base: url, authorization: authorization)
     }
     public func recover(_ previous: BrowserBackup, passwords: Bool, to url: URL, authorization: PublicationGuard? = nil) throws {
-        guard previous.target == backup.target, previous.profile == backup.profile, previous.id != backup.id, previous.date <= backup.date else {
+        guard case let .archive(store) = verification, backup.purpose == .restore,
+              previous.target == backup.target, previous.profile == backup.profile, previous.id != backup.id, previous.date <= backup.date else {
             throw Problem("请选择此目标浏览器的另一份历史备份。")
         }
         let original = try store.read(previous.id)

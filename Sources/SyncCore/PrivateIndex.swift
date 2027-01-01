@@ -80,8 +80,11 @@ public struct PrivateIndex: Codable, Sendable, Equatable {
             case .added, .duplicate:
                 confirmed.insert(key)
             case .conflict:
+                // A file-only disagreement says nothing about the local secret.
+                // Only resolved(_:from:) records an explicitly applied choice.
+                guard !report.accountsOnly else { continue }
                 conflicts.insert(key)
-            case .invalid, .failed, .held:
+            case .existing, .invalid, .failed, .held:
                 continue
             }
             direct[key, default: []].insert(browser)

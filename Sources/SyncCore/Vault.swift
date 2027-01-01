@@ -76,13 +76,28 @@ public final class Vault: @unchecked Sendable {
     private let lock = NSLock()
     // Ephemeral, local to this Vault. A report contains neither plaintext nor an
     // unkeyed verifier for the source file. Re-opening the app invalidates old reports.
-    private let importKey = SymmetricKey(size: .bits256)
+    private let importKey: SymmetricKey
 
-    public convenience init() { self.init(store: KeychainVaultStore()) }
+    public convenience init() { self.init(store: LegacyVaultReader()) }
 
     public static func inMemory() -> Vault { Vault(store: MemoryVaultStore()) }
 
-    init(store: VaultStore) { self.store = store }
+    init(store: VaultStore, importKey: SymmetricKey = SymmetricKey(size: .bits256)) {
+        self.store = store
+        self.importKey = importKey
+    }
+
+    /// Use one revision-checked snapshot for the credential and its browser
+    /// associations. The temporary view accepts previews of this Vault only.
+    public func withLocalTransaction<T>(_ change: (Vault, inout PrivateIndex) throws -> T) throws -> T {
+        guard let local = store as? LocalVaultStore else { throw VaultError.invalidMetadata }
+        return try lock.withLock {
+            try local.transaction { staging, index in
+                let view = Vault(store: staging, importKey: importKey)
+                return try change(view, &index)
+            }
+        }
+    }
 
     /// Origins have no path, query or fragment. Keep subdomains, non-default ports
     /// and trailing dots distinct. Refuse ambiguous authorities instead of widening a match.
@@ -185,6 +200,18 @@ public final class Vault: @unchecked Sendable {
         }
     }
 
+    /// A user selected this exact site and username before authentication.
+    /// Check all three attributes in the same read, including for browser fill.
+    public func password(for item: VaultItem) throws -> String {
+        try lock.withLock {
+            guard UUID(uuidString: item.id) != nil else { throw VaultError.invalidMetadata }
+            let bytes = try store.secret(for: item)
+            guard let value = String(data: bytes, encoding: .utf8), Self.validPassword(value)
+            else { throw VaultError.invalidMetadata }
+            return value
+        }
+    }
+
     @discardableResult
     public func add(origin: String, username: String, password: String) throws -> VaultItem {
         guard Self.validPassword(password) else { throw VaultError.invalidPassword }
@@ -218,18 +245,24 @@ public final class Vault: @unchecked Sendable {
         !password.isEmpty && password.utf8.count <= 16_384 && !password.utf8.contains(0)
     }
 
-    /// Both calls accept only bytes selected by the user. No paths, browser data,
-    /// external imports, temporary files, logs or credential caches are involved.
+    /// Compare passwords exactly for callers that have authorized secret access.
     public func previewCSV(_ data: Data, excluding: Set<String> = []) throws -> VaultImportReport {
         try processCSV(data, commit: false, excluding: excluding)
     }
 
-    /// The UI must authorize each click and re-read the selected file first.
+    /// Classify user-selected CSV bytes using local account metadata only.
+    /// Existing accounts are skipped unless the user explicitly chooses a row.
+    public func previewAccountsCSV(_ data: Data, excluding: Set<String> = []) throws -> VaultImportReport {
+        try processCSV(data, commit: false, excluding: excluding, accountsOnly: true)
+    }
+
+    /// The UI must authorize disclosure and re-read the selected file first.
     /// Return one CSV value without reading any saved password or mutating the vault.
     public func previewConflictPassword(_ row: VaultImportRow, from data: Data,
                                         confirming preview: VaultImportReport,
                                         excluding: Set<String> = []) throws -> String {
-        guard data.count <= Self.maxCSVBytes, preview.containsPreviewConflict(row), let ticket = row.ticket,
+        guard data.count <= Self.maxCSVBytes, preview.containsPreviewConflict(row, excluding: excluding),
+              let ticket = row.ticket,
               HMAC<SHA256>.isValidAuthenticationCode(ticket, authenticating: data, using: importKey)
         else { throw VaultError.invalidConflict }
         let (item, bytes) = try VaultCSV(data: data, excluding: excluding).selected(row)
@@ -246,14 +279,29 @@ public final class Vault: @unchecked Sendable {
 
     public func importCSV(_ data: Data, excluding: Set<String> = [],
                           confirming preview: VaultImportReport? = nil) throws -> VaultImportReport {
-        try processCSV(data, commit: true, excluding: excluding, confirming: preview)
+        try processCSV(data, commit: true, excluding: excluding,
+                       accountsOnly: preview?.accountsOnly ?? false, confirming: preview)
+    }
+
+    /// Stage local CSV writes in one snapshot. The store publishes that snapshot
+    /// before returning any receipt. Previews never begin a write transaction.
+    private func withCSVStore<T>(writing: Bool, _ body: (VaultStore) throws -> T) throws -> T {
+        try lock.withLock {
+            if writing, let local = store as? LocalVaultStore { return try local.batch(body) }
+            return try body(store)
+        }
     }
 
     private func processCSV(_ data: Data, commit: Bool, excluding: Set<String>,
+                            accountsOnly: Bool = false,
                             confirming preview: VaultImportReport? = nil) throws -> VaultImportReport {
         let parsed = try VaultCSV(data: data, excluding: excluding)
         let ticket = Data(HMAC<SHA256>.authenticationCode(for: data, using: importKey))
-        return try lock.withLock { try parsed.apply(to: store, commit: commit, ticket: ticket, confirming: preview) }
+        return try withCSVStore(writing: commit) { store in
+            let report = try parsed.apply(to: store, commit: commit, ticket: ticket, accountsOnly: accountsOnly, confirming: preview)
+            if commit && self.store is LocalVaultStore && report.failed != 0 { throw VaultError.invalidConflict }
+            return report
+        }
     }
 
     /// Call only after the person explicitly confirms this single conflicting row.
@@ -280,15 +328,17 @@ public final class Vault: @unchecked Sendable {
 
     /// Keys in the result are the CSV row numbers actually committed. Validate
     /// the file once and read only metadata, then use the same revision predicate
-    /// as a single edit. Nothing throws after the first attempted mutation.
+    /// as a single edit. A denied row stops the batch, preserving earlier
+    /// successes. Failed publication of a local batch throws without a receipt.
     public func resolveConflicts(_ rows: [VaultImportRow], from data: Data,
                                  excluding: Set<String> = []) throws -> [Int: VaultItem] {
         guard !rows.isEmpty else { return [:] }
         let parsed = try VaultCSV(data: data, excluding: excluding)
         let ticket = Data(HMAC<SHA256>.authenticationCode(for: data, using: importKey))
         let selections = parsed.selected(rows, ticket: ticket)
+        if store is LocalVaultStore, selections.count != rows.count { throw VaultError.invalidConflict }
         guard !selections.isEmpty else { return [:] }
-        return try lock.withLock {
+        func resolve(_ store: VaultStore) throws -> [Int: VaultItem] {
             var existing: [String: VaultItem] = [:]
             var ids = Set<String>()
             for item in try store.metadata() {
@@ -318,6 +368,11 @@ public final class Vault: @unchecked Sendable {
             }
             return completed
         }
+        return try withCSVStore(writing: true) { snapshot in
+            let completed = try resolve(snapshot)
+            if store is LocalVaultStore, completed.count != rows.count { throw VaultError.invalidConflict }
+            return completed
+        }
     }
 
     /// Explicit nil means all records. An empty or stale selection never expands to all.
@@ -333,13 +388,18 @@ public final class Vault: @unchecked Sendable {
     }
 
     private func export(_ browser: VaultBrowser, ids: Set<String>?, allowBatches: Bool) throws -> [Data] {
+        guard !(store is LegacyVaultReader) else { throw LegacyVaultReader.readOnly }
         guard ids?.isEmpty != true else { throw VaultError.emptySelection }
-        return try lock.withLock {
+        func encode(_ store: VaultStore) throws -> [Data] {
             let selected = try store.metadata().filter { ids?.contains($0.id) ?? true }
             guard ids == nil || ids?.count == selected.count else { throw VaultError.notFound }
             guard !selected.isEmpty else { throw VaultError.emptySelection }
             return try VaultCSVWriter(browser: browser).encode(selected.sorted(by: Self.ordered),
                                                               from: store, allowBatches: allowBatches)
+        }
+        return try lock.withLock {
+            if let local = store as? LocalVaultStore { return try local.readSnapshot(encode) }
+            return try encode(store)
         }
     }
 

@@ -44,7 +44,7 @@ struct UpdateSettings: View {
                     }
                     if let version = updates.preparedVersion {
                         DividerLine()
-                        option("\(version) 已准备好", detail: "可在锁定密码库后立即安装。已下载的更新也会在退出双栖时安装。") {
+                        option("\(version) 已准备好", detail: "结束密码授权后可立即安装。已下载的更新也会在退出双栖时安装。") {
                             Button("安装并重新打开") { updates.installPrepared() }
                                 .buttonStyle(.smallAction).disabled(!updates.canInstall)
                         }
@@ -81,7 +81,7 @@ struct UpdateSettings: View {
         if policy.idleRestart && !policy.automaticInstall {
             return "此偏好已保留。开启自动检查和下载后才会生效，也可以单独关闭。"
         }
-        return "需开启自动检查和下载。新版本就绪后，屏幕解锁、密码库锁定且双栖退到后台空闲 30 秒时才会重启。默认关闭。"
+        return "需开启自动检查和下载。新版本就绪后，屏幕解锁、密码授权已结束且双栖退到后台空闲 30 秒时才会重启。默认关闭。"
     }
 
     private func option<Control: View>(_ title: String, detail: String, @ViewBuilder control: () -> Control) -> some View {

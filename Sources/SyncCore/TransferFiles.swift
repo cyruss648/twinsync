@@ -7,12 +7,13 @@ public final class PublicationGuard: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
-    public init() {}
+    private let deadline: ContinuousClock.Instant?
+    public init(until deadline: ContinuousClock.Instant? = nil) { self.deadline = deadline }
     public func cancel() { lock.withLock { cancelled = true } }
 
     fileprivate func perform<T>(_ action: () throws -> T) throws -> T {
         try lock.withLock {
-            guard !cancelled, !Task.isCancelled else { throw Problem("授权已失效，已停止写出文件。") }
+            guard !cancelled, !Task.isCancelled, deadline.map({ .now < $0 }) ?? true else { throw Problem("授权已失效，已停止写出文件。") }
             return try action()
         }
     }

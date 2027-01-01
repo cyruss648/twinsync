@@ -56,8 +56,8 @@ struct PasswordPresentation {
     }
 }
 
-/// One approval is valid for one disclosure. Neither the report nor the
-/// published UI state contains the value. Late asynchronous results are ignored.
+/// Each disclosure has a separate lifetime, even when verification is reused.
+/// Neither the report nor the published UI state contains the value.
 @MainActor
 final class PasswordPeek<Key: Equatable>: ObservableObject {
     typealias Context = Key
@@ -138,6 +138,9 @@ struct SavedPasswordSheet: View {
     let item: VaultItem
     let request: UUID
     @StateObject private var peek = SavedPasswordPeek()
+    private var canReveal: Bool {
+        model.accountsReady && !model.demo && !model.busy && model.fill == nil
+    }
     private var revealed: String? {
         guard model.unlocked else { return nil }
         return peek.password(for: SavedPasswordContext(accountID: item.id, epoch: model.lockEpoch,
@@ -174,12 +177,12 @@ struct SavedPasswordSheet: View {
                 } else if revealed != nil {
                     Button("隐藏") { peek.hide() }.buttonStyle(.smallAction)
                 } else {
-                    Button("验证并显示") { Task { await reveal() } }.buttonStyle(.smallAction)
-                        .disabled(!model.unlocked || model.busy)
+                    Button(model.unlocked ? "显示密码" : "验证并显示") { Task { await reveal() } }
+                        .buttonStyle(.smallAction).disabled(!canReveal)
                 }
             }
             if let problem { Hint(text: problem, color: .rust) }
-            else { Text("15 秒后自动隐藏。切换窗口或锁定密码库也会隐藏。").note() }
+            else { Text("15 秒后自动隐藏。切换窗口或结束密码授权会立即隐藏。").note() }
             HStack {
                 Spacer()
                 Button("关闭") { peek.hide(); dismiss() }
@@ -204,7 +207,7 @@ struct SavedPasswordSheet: View {
     }
 
     @MainActor private func reveal() async {
-        guard !reading, !model.busy, model.unlocked else { return }
+        guard !reading, canReveal else { return }
         reading = true
         defer { reading = false }
         let epoch = model.lockEpoch
@@ -214,8 +217,9 @@ struct SavedPasswordSheet: View {
             if NSApp.isActive, NSApp.keyWindow?.isSheet == true { break }
             do { try await Task.sleep(for: .milliseconds(35)) } catch { return }
         }
-        guard !Task.isCancelled, let window = NSApp.keyWindow, window.isSheet else {
-            problem = "请回到这个窗口，点「验证并显示」。"
+        guard !Task.isCancelled, canReveal, epoch == model.lockEpoch, NSApp.isActive,
+              let window = NSApp.keyWindow, window.isSheet else {
+            problem = "请回到这个窗口后再次尝试显示密码。"
             return
         }
         do {

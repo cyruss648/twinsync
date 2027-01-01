@@ -38,15 +38,21 @@ private struct ImportReceipt {
         }
     }
 
-    init(passwords report: VaultImportReport, selected: Set<Int>, resolved: Set<Int>) {
+    init(passwords report: VaultImportReport, selected: Set<Int>, resolved: Set<Int>, upgraded: Bool) {
         // A chosen conflict may have become an ordinary insert, a match, or
         // a failed insert before commit. Each row gets its final status once.
         let unconfirmed = report.rows.compactMap { row in
-            row.status == .conflict && selected.contains(row.id) && !resolved.contains(row.id) ? row.id : nil
+            row.canResolve && selected.contains(row.id) && !resolved.contains(row.id) ? row.id : nil
         }
+        let resolvedAccounts = Set(report.rows.compactMap { resolved.contains($0.id) ? $0.sourceKey : nil })
         let unselected = report.rows.compactMap { row in
-            row.status == .conflict && !selected.contains(row.id) ? row.id : nil
+            row.status == .conflict && !selected.contains(row.id) &&
+                row.sourceKey.map(resolvedAccounts.contains) != true ? row.id : nil
         }
+        let alternatives = report.rows.filter { row in
+            row.status == .conflict && !selected.contains(row.id) &&
+                row.sourceKey.map(resolvedAccounts.contains) == true
+        }.count
         func ids(_ status: VaultImportStatus) -> [Int] {
             report.rows.compactMap { $0.status == status ? $0.id : nil }
         }
@@ -61,11 +67,17 @@ private struct ImportReceipt {
         issues = groups
         incomplete = !groups.isEmpty
         let changed = report.added + resolved.count > 0
-        if incomplete { title = changed ? "密码导入部分完成" : "未导入新密码" }
+        if upgraded { title = "新版加密库已建立" }
+        else if incomplete { title = changed ? "密码导入部分完成" : "未导入新密码" }
         else { title = changed ? "密码导入完成" : "已核对现有密码" }
         let pending = groups.reduce(0) { $0 + $1.rows.count }
-        summary = "新增 \(report.added) 个账号，采用 \(resolved.count) 条冲突记录，\(report.duplicates) 条记录相同。"
-            + (pending > 0 ? "另有 \(pending) 条记录需要核对。" : "")
+        let kept = report.rows.filter { $0.status == .existing && !resolved.contains($0.id) }.count
+        summary = (upgraded
+            ? "新版库共 \(report.added + resolved.count) 个账号。旧库与原清单已保留，浏览器未改动。"
+            : "新增 \(report.added) 个账号，采用 \(resolved.count) 条指定记录，\(report.duplicates) 条记录相同。")
+            + (alternatives > 0 ? "同一账号的另外 \(alternatives) 条候选已跳过。" : "")
+            + (kept > 0 ? "未采用 \(kept) 条已有账号记录。" : "")
+            + (pending > 0 ? "另有 \(pending) 条记录未采用。" : "")
     }
 
     init(books report: BookImport) {
@@ -101,7 +113,8 @@ struct ImportSheet: View {
     @State private var previewID = UUID()
     @State private var imported: BookImport?
     @State private var passwordReport: VaultImportReport?
-    @State private var input: Data?
+    @State private var previewExclusions = Set<String>()
+    @State private var migration: VaultUpgrade?
     @State private var result: ImportReceipt?
     @State private var receivedInitialURL = false
     @State private var problem: String?
@@ -165,9 +178,9 @@ struct ImportSheet: View {
                 if let result {
                     Button(result.incomplete ? "关闭" : "完成") { dismiss() }.buttonStyle(.primary).keyboardShortcut(.defaultAction)
                 } else if previewing {
-                    Button(onlyMatches ? "核对已有记录" : "确认导入") {
+                    Button(migration != nil ? "建立新版加密库…" : onlyMatches ? "核对已有记录" : "确认导入") {
                         peek.hide()
-                        if !chosen.isEmpty { confirmReplacements = true } else { save() }
+                        if migration != nil || !chosen.isEmpty { confirmReplacements = true } else { save() }
                     }.buttonStyle(.primary).disabled(!canCommit)
                 } else {
                     Button("预览导入") { preview() }.buttonStyle(.primary).keyboardShortcut(.defaultAction)
@@ -189,16 +202,36 @@ struct ImportSheet: View {
             }
             .onChange(of: selectedIssue) { _, _ in peek.hide() }
             .onChange(of: model.lockEpoch) { _, _ in peek.hide() }
+            .onChange(of: model.passwordDeadline) { old, next in
+                guard asset == .password, old != nil, next == nil else { return }
+                peek.hide()
+                confirmReplacements = false
+                if passwordReport?.accountsOnly == false {
+                    clearPreview()
+                    problem = "密码授权已结束，请重新预览。"
+                }
+            }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
                 peek.lostFocus()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
                 peek.lostFocus()
             }
-            .alert("采用文件中选定的 \(chosen.count) 条密码？", isPresented: $confirmReplacements) {
+            .alert(migration != nil ? "用 \(source.title) 文件建立新版加密库？" : "采用文件中选定的 \(chosen.count) 条密码？",
+                   isPresented: $confirmReplacements) {
                 Button("继续核对", role: .cancel) {}
-                Button("采用选中记录", role: .destructive) { save() }
-            } message: { Text("已有的同站同账号密码会被替换。文件内相互冲突的新账号只会采用你勾选的那一行。") }
+                if migration != nil {
+                    Button("建立新版加密库") { save() }
+                } else {
+                    Button("采用选中记录", role: .destructive) { save() }
+                }
+            } message: {
+                if let migration {
+                    Text("旧库的 \(migration.covered) 个账号均已覆盖。采用文件内没有歧义的密码和已勾选的冲突行，重新建立来源清单。旧钥匙串记录和原清单保留供回退。不会写入浏览器。")
+                } else {
+                    Text("已有的同站同账号密码会被替换。文件内相互冲突的新账号只会采用你勾选的那一行。")
+                }
+            }
     }
     private func changeSource(_ next: VaultBrowser) {
         guard next != source, !form.busy, !form.opening else { return }
@@ -219,8 +252,9 @@ struct ImportSheet: View {
     var canCommit: Bool {
         guard canPreview else { return false }
         if let imported { return !imported.added.isEmpty || !imported.matched.isEmpty }
-        if let report = passwordReport, input != nil {
-            return model.unlocked && ImportReceipt.canApply(report, choices: chosen)
+        if let report = passwordReport, model.accountsReady {
+            if let migration { return model.legacyVault && migration.canInstall(choices: chosen) }
+            return !model.legacyVault && ImportReceipt.canApply(report, choices: chosen)
         }
         return false
     }
@@ -301,36 +335,60 @@ struct ImportSheet: View {
     @ViewBuilder func secretReport(_ report: VaultImportReport) -> some View {
         HStack(spacing: 8) {
             StatLabel(label: "新增", count: report.added, color: .ocean)
-            StatLabel(label: "相同", count: report.duplicates)
+            if report.accountsOnly { StatLabel(label: "本机已有", count: report.existing) }
+            StatLabel(label: report.accountsOnly ? "文件重复" : "相同", count: report.duplicates)
             StatLabel(label: "冲突", count: report.conflicts, color: .ember)
             StatLabel(label: "暂缓", count: report.held, color: .ember)
             StatLabel(label: "跳过", count: report.invalid, color: .quiet)
         }
-        if !ImportReceipt.canApply(report, choices: chosen) {
-            Hint(text: report.conflicts > 0
-                 ? "没有可直接导入的记录。请先勾选要采用的冲突行，每个账号最多选一行。若无法确认，请返回来源浏览器核对。"
-                 : "没有可导入的记录。请检查来源文件和回写清单，保留原始数据。", color: .ember)
+        if let migration {
+            let required = migration.requiredChoices.subtracting(chosen.keys).count
+            if !migration.missing.isEmpty {
+                Hint(text: "旧库有 \(migration.missing.count) 个账号未覆盖。请在「缺项」查看。建库需一份完整文件，不能分次补齐。旧库可继续查阅。", color: .rust)
+            } else if required > 0 {
+                Hint(text: "还有 \(required) 个旧账号在文件里有不同密码。请为每个账号选择一行后再建立新版库。", color: .ember)
+            } else {
+                Hint(text: "已覆盖全部 \(migration.covered) 个旧账号，未读取旧密码。建立新版库会采用文件内无冲突的密码，未勾选的冲突行会跳过。旧库保留。", color: .ocean)
+            }
+        } else if report.accountsOnly {
+            Text("只核对网站和用户名，本机已有的账号默认保留。每个账号最多采用一行。确认时还会检查回写清单。").note()
         } else {
-            Text(onlyMatches
-                 ? "将为相同的记录关联导入来源。未勾选的冲突不会采用，暂缓与跳过的记录也不会导入。"
-                 : "每个账号最多勾选一个密码。未选的冲突、暂缓和跳过的记录不会导入。暂缓项来自回写清单。").note()
+            Text("已比对密码。只会替换勾选的记录。暂缓和跳过的记录不会导入。").note()
         }
-        Picker("范围", selection: $selectedIssue) {
-            Text("冲突").tag("冲突")
-            Text("其他").tag("其他")
-        }.pickerStyle(.segmented).labelsHidden().frame(width: 156)
-        let listed = report.rows.filter { ($0.status == .conflict) == (selectedIssue == "冲突") }
-        if listed.isEmpty {
-            EmptyNote(icon: "checkmark.shield", title: "此分类没有记录", message: "可切换分类查看其余项目。")
-        } else {
+        HStack {
+            Picker("范围", selection: $selectedIssue) {
+                Text("冲突").tag("冲突")
+                if report.accountsOnly { Text("本机已有").tag("本机已有") }
+                Text("其他").tag("其他")
+                if let migration, !migration.missing.isEmpty { Text("缺项").tag("缺项") }
+            }.pickerStyle(.segmented).labelsHidden().frame(width: migration != nil ? 303 : 251)
+            Spacer()
+            if migration == nil, report.accountsOnly, report.existing + report.conflicts > 0 {
+                Button("比对本机密码…") { comparePasswords() }.buttonStyle(.smallAction)
+                    .help("验证后比对具体密码，重新生成预览并清空当前选择。")
+            }
+        }
+        if selectedIssue == "缺项", let migration {
             ScrollView {
-                LazyVStack(spacing: 3) {
-                    ForEach(listed) { row in
-                        passwordRow(row)
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(migration.missing) { item in
+                        Text(verbatim: item.origin + " · " + item.label).lineLimit(1)
                     }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            let listed = report.rows.filter { issue(for: $0) == selectedIssue }
+            if listed.isEmpty {
+                EmptyNote(icon: "checkmark.shield", title: "此分类没有记录", message: "可切换分类查看其余项目。")
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 3) { ForEach(listed) { row in passwordRow(row) } }
                 }
             }
         }
+    }
+    private func issue(for row: VaultImportRow) -> String {
+        row.status == .conflict ? "冲突" : row.status == .existing ? "本机已有" : "其他"
     }
     private func peekContext(_ row: VaultImportRow) -> ImportPasswordPeek.Context {
         .init(preview: previewID, epoch: model.lockEpoch, source: source, row: row.id)
@@ -353,12 +411,15 @@ struct ImportSheet: View {
                     Button(showing ? "隐藏" : "查看此行密码") {
                         if showing { peek.hide() } else { viewConflict(row) }
                     }.buttonStyle(.lightAction).fixedSize()
-                        .help("每次验证后仅显示本行密码，15 秒后或离开窗口时隐藏。")
-                    Toggle("采用此行", isOn: Binding(get: { chosen[key] == row.id }, set: {
-                        peek.hide()
-                        chosen[key] = $0 ? row.id : nil
-                        model.touch()
-                    })).toggleStyle(.checkbox).fixedSize()
+                        .help("验证后 10 分钟内可重复查看。单条密码显示 15 秒，离开窗口即隐藏。")
+                    if migration != nil && row.status == .existing {
+                        Tag(text: "建库时采用")
+                    } else {
+                        Toggle("采用此行", isOn: Binding(get: { chosen[key] == row.id }, set: {
+                            peek.hide()
+                            chosen[key] = $0 ? row.id : nil
+                        })).toggleStyle(.checkbox).fixedSize()
+                    }
                 } else {
                     Tag(text: row.status == .added ? "新增" : row.status == .duplicate ? "相同" :
                         row.status == .held ? "暂缓" : row.status == .conflict ? "需重新预览" : "跳过")
@@ -381,27 +442,30 @@ struct ImportSheet: View {
               let file = form.passURL, let original = verifiedSelection(),
               let window = NSApp.keyWindow else { return }
         problem = nil
-        let context = peekContext(row), vault = model.vault, excluded = heldKeys
+        let context = peekContext(row), vault = model.vault, excluded = previewExclusions
         Task { @MainActor in
             let failure = await peek.show(context, current: {
-                guard context == peekContext(row), model.unlocked, model.page == .vault,
+                guard context == peekContext(row), model.accountsReady, model.page == .vault,
                       case .inbound(.password, _, _) = model.panel, canPreview, !confirmReplacements,
-                      selectedIssue == "冲突", passwordReport != nil, input != nil,
-                      excluded == heldKeys, file == form.passURL, model.fill == nil else { return false }
+                      selectedIssue == issue(for: row), passwordReport != nil,
+                      excluded == previewExclusions, file == form.passURL, model.fill == nil else { return false }
                 guard NSApp.isActive, window.isSheet, window.isKeyWindow, window === NSApp.keyWindow else {
-                    problem = "窗口未处于前台。请回到此窗口重新验证。"
+                    problem = "窗口未处于前台。请回到此窗口重新查看。"
                     return false
                 }
                 return verifiedSelection() == original
             }, authorize: {
-                try await model.authorize("查看 \(context.source.title) 导入文件第 \(row.id) 行的密码")
+                try await model.authorizePasswords("查看 \(context.source.title) 导入文件第 \(row.id) 行的密码", storage: false)
             }, read: {
-                try await Task.detached(priority: .userInitiated) {
+                guard model.unlocked else { throw VaultError.invalidConflict }
+                let value = try await Task.detached(priority: .userInitiated) {
                     let data = try TransferFiles.read(file, limit: Vault.maxCSVBytes, expected: original)
                     return try vault.previewConflictPassword(row, from: data, confirming: report, excluding: excluded)
                 }.value
+                guard model.unlocked, context == peekContext(row) else { throw VaultError.invalidConflict }
+                return value
             })
-            guard let failure, context == peekContext(row), model.unlocked else { return }
+            guard let failure, context == peekContext(row) else { return }
             switch failure {
             case .authorization:
                 problem = "未完成身份验证，没有显示密码。"
@@ -417,7 +481,8 @@ struct ImportSheet: View {
         previewID = UUID()
         imported = nil
         passwordReport = nil
-        input = nil
+        migration = nil
+        previewExclusions = []
         chosen = [:]
         confirmReplacements = false
         problem = nil
@@ -449,25 +514,56 @@ struct ImportSheet: View {
                         return try books.preview(report.snapshot, source: source, skipped: report.skipped)
                     }.value
                 } else {
-                    guard model.unlocked else { throw Problem("请先解锁密码库。") }
-                    let epoch = model.lockEpoch, vault = model.vault, blocked = heldKeys
-                    let (bytes, report) = try await Task.detached {
+                    guard model.accountsReady else { throw Problem("请先刷新账号列表。") }
+                    let epoch = model.lockEpoch, vault = model.vault, blocked = heldKeys, id = previewID
+                    let report = try await Task.detached {
                         let data = try TransferFiles.read(url, limit: Vault.maxCSVBytes, expected: expected)
-                        return (data, try vault.previewCSV(data, excluding: blocked))
+                        return try vault.previewAccountsCSV(data, excluding: blocked)
                     }.value
-                    guard epoch == model.lockEpoch else { return }
+                    guard epoch == model.lockEpoch, id == previewID, form.passURL == url,
+                          case .inbound(.password, _, _) = model.panel, verifiedSelection() == expected else { return }
                     previewID = UUID()
-                    input = bytes
+                    previewExclusions = blocked
                     passwordReport = report
-                    selectedIssue = report.conflicts == 0 ? "其他" : "冲突"
-                    model.touch()
+                    migration = model.legacyVault ? VaultUpgrade(legacy: model.credentials ?? [], preview: report) : nil
+                    selectedIssue = migration?.missing.isEmpty == false ? "缺项" :
+                        report.conflicts > 0 ? "冲突" : report.existing > 0 ? "本机已有" : "其他"
                 }
+            } catch { problem = error.localizedDescription }
+        }
+    }
+
+    private func comparePasswords() {
+        guard canPreview, !model.legacyVault, let url = form.passURL,
+              let expected = verifiedSelection(), passwordReport?.accountsOnly == true else { return }
+        let id = previewID, epoch = model.lockEpoch
+        peek.hide()
+        form.busy = true
+        problem = nil
+        Task {
+            defer { form.busy = false }
+            do {
+                try await model.authorizePasswords("比对所选文件与本机密码")
+                try model.requireVault(epoch)
+                guard id == previewID, verifiedSelection() == expected else { return }
+                let blocked = heldKeys, vault = model.vault
+                let report = try await Task.detached {
+                    let data = try TransferFiles.read(url, limit: Vault.maxCSVBytes, expected: expected)
+                    return try vault.previewCSV(data, excluding: blocked)
+                }.value
+                try model.requireVault(epoch)
+                guard id == previewID, verifiedSelection() == expected else { return }
+                previewID = UUID()
+                previewExclusions = blocked
+                passwordReport = report
+                chosen = [:]
+                selectedIssue = report.conflicts > 0 ? "冲突" : "其他"
             } catch { problem = error.localizedDescription }
         }
     }
     private func save() {
         peek.hide()
-        guard canCommit, verifiedSelection() != nil else { return }
+        guard canCommit, let expected = verifiedSelection() else { return }
         form.busy = true
         problem = nil
         Task {
@@ -487,14 +583,13 @@ struct ImportSheet: View {
                         model.notice(receipt.summary)
                         dismiss()
                     }
-                } else if let passwordReport, let input {
-                    let selected = passwordReport.rows.filter { row in
-                        row.canResolve && row.sourceKey.flatMap { chosen[$0] } == row.id
-                    }
-                    let summary = try await model.importPasswords(data: input, preview: passwordReport, source: source,
-                                                                  skipped: heldKeys, conflicts: selected)
-                    result = ImportReceipt(passwords: summary.report, selected: Set(selected.map(\.id)),
-                                           resolved: summary.resolvedIDs)
+                } else if let passwordReport, let url = form.passURL {
+                    let upgrading = migration != nil
+                    let summary = try await model.importPasswords(file: url, expected: expected, preview: passwordReport,
+                        source: source, skipped: previewExclusions, includeRemoved: form.includeRemoved,
+                        choices: chosen, upgrade: upgrading)
+                    result = ImportReceipt(passwords: summary.report, selected: Set(chosen.values),
+                                           resolved: summary.resolvedIDs, upgraded: upgrading)
                     clearPreview()
                 }
             } catch { problem = error.localizedDescription }

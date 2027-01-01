@@ -8,10 +8,13 @@ struct VaultPage: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            if let request = model.fill {
-                requestHeader(request)
-                if model.unlocked { fillAccounts(request) }
-                else { locked }
+            if let request = model.fill { requestHeader(request) }
+            if model.demo {
+                EmptyNote(icon: "key", title: "示例资料库不提供密码", message: "结束体验后可查看本机账号。")
+            } else if !model.accountsReady {
+                accountStatus
+            } else if let request = model.fill {
+                fillAccounts(request)
             } else {
                 if !model.originFilter.isEmpty {
                     HStack {
@@ -25,15 +28,16 @@ struct VaultPage: View {
                             model.originFilter = ""
                             model.vaultBrowserFilter = nil
                             model.selection = []
-                            model.touch()
                         }.buttonStyle(.smallAction).disabled(model.busy)
                     }.card(padding: 13).padding(.horizontal, 27)
                 }
-                if model.unlocked { managedAccounts }
-                else { locked }
+                managedAccounts
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onChange(of: model.selection) { _, _ in model.touch() }
+        .task(id: model.lockEpoch) {
+            guard !model.demo else { return }
+            _ = await model.loadAccountList()
+        }
         .overlay {
             if targeted && model.canPresent {
                 RoundedRectangle(cornerRadius: 15).strokeBorder(Color.iris, lineWidth: 2).padding(15)
@@ -44,7 +48,18 @@ struct VaultPage: View {
                   file.isFileURL, file.pathExtension.lowercased() == "csv" else { return false }
             model.inbound(.password, url: file)
             return true
-        } isTargeted: { targeted = $0 && model.canPresent }
+        } isTargeted: { targeted = $0 && model.canPresent && !model.demo }
+    }
+
+    @ViewBuilder private var accountStatus: some View {
+        if let error = model.accountLoadError {
+            EmptyNote(icon: "exclamationmark.triangle", title: "无法读取账号列表", message: error)
+            Button("重试") { Task { _ = await model.loadAccountList() } }
+                .buttonStyle(.primary).disabled(model.busy)
+            Spacer(minLength: 54)
+        } else {
+            ProgressView("正在读取本机账号…").frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
     private func requestHeader(_ request: CredentialRequest) -> some View {
@@ -70,15 +85,16 @@ struct VaultPage: View {
     /// contextual action, or stale search cannot open another credential here.
     @ViewBuilder private func fillAccounts(_ request: CredentialRequest) -> some View {
         let accounts = model.visibleCredentials
-        HStack(spacing: 10) {
-            Label("请核对网站和账号。验证后只填入当前页面，不会提交表单。", systemImage: "lock.shield")
+        VStack(alignment: .leading, spacing: 5) {
+            Label("每次填入都需验证。请核对网站和账号，填入后不会自动提交表单。", systemImage: "lock.shield")
                 .note()
-            Spacer()
-            Button { model.lock() } label: { Label("锁定", systemImage: "lock") }.buttonStyle(.smallAction)
-        }.padding(.horizontal, 28)
+            if model.legacyVault {
+                Text("读取旧版密码时，系统钥匙串可能另行请求授权。").note()
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 28)
         if accounts.isEmpty {
             EmptyNote(icon: "key", title: "此网站没有可填入的账号",
-                      message: "只匹配相同协议、域名和端口。请取消请求，再到密码库添加或导入账号。")
+                      message: "只匹配相同协议、域名和端口。请取消请求，再到密码库导入账号。")
             Spacer(minLength: 54)
         } else {
             ScrollView {
@@ -98,26 +114,63 @@ struct VaultPage: View {
         }
     }
 
+    @ViewBuilder private var accessStatus: some View {
+        if model.unlocked, let deadline = model.passwordDeadline {
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                let remaining = max(Duration.zero, ContinuousClock.now.duration(to: deadline))
+                let time = remaining.formatted(.time(pattern: .minuteSecond(
+                    padMinuteToLength: 2, fractionalSecondsLength: 0, roundFractionalSeconds: .up)))
+                Tag(text: "已验证 · \(time)", color: .ocean).monospacedDigit()
+            }
+            Text(model.legacyVault ? "可逐条查看或复制密码" : "可直接查看、复制或导出密码").note()
+        } else {
+            Tag(text: "密码受保护", color: .ocean)
+            Text(model.legacyVault ? "首次查看或复制时验证，10 分钟内有效。" : "首次查看、复制或导出时验证，10 分钟内有效。").note()
+        }
+    }
+
+    private var legacyNotice: some View {
+        HStack(spacing: 12) {
+            Glyph(name: "key.fill", tint: .ember, size: 33)
+            VStack(alignment: .leading, spacing: 5) {
+                Text("旧版密码库只读，无法批量导出。读取单条密码时，钥匙串可能另行请求授权。")
+                    .font(.system(size: 13, weight: .medium))
+                Text("点「导入密码」，选择完整的密码 CSV 建立新版密码库。旧库会保留在本机。")
+                    .note().fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Button("导入密码") { model.inbound(.password) }
+                .buttonStyle(.smallAction).disabled(!model.canPresent)
+        }.card(padding: 13).padding(.horizontal, 27)
+    }
+
     @ViewBuilder private var managedAccounts: some View {
         let accounts = model.visibleCredentials
+        if model.legacyVault { legacyNotice }
         HStack(spacing: 9) {
-            Tag(text: "已解锁", color: .ocean)
-            Text("点眼睛查看单条密码 · 2 分钟无操作后上锁").note()
+            accessStatus
             Spacer()
-            Menu {
-                Button("全部来源") { choose(nil) }
-                ForEach(VaultBrowser.choices) { browser in
-                    Button(browser.title) { choose(browser) }
-                }
-            } label: { Label(model.vaultBrowserFilter?.title ?? "关联浏览器", systemImage: "line.3.horizontal.decrease") }
-                .menuStyle(.borderlessButton).fixedSize().disabled(!model.canPresent)
-            Button { model.lock() } label: { Label("锁定", systemImage: "lock") }.buttonStyle(.smallAction)
+            if model.indexReady {
+                Menu {
+                    Button("全部来源") { choose(nil) }
+                    ForEach(VaultBrowser.choices) { browser in
+                        Button(browser.title) { choose(browser) }
+                    }
+                } label: { Label(model.vaultBrowserFilter?.title ?? "关联浏览器", systemImage: "line.3.horizontal.decrease") }
+                    .menuStyle(.borderlessButton).fixedSize().disabled(!model.canPresent)
+            }
+            if model.unlocked {
+                Button { model.lock() } label: { Label("结束密码授权", systemImage: "lock") }
+                    .buttonStyle(.smallAction).help("下次访问密码时重新验证，仍可浏览账号列表")
+            }
         }.padding(.horizontal, 28)
         if accounts.isEmpty {
             EmptyNote(icon: "key", title: "没有符合条件的账号",
-                      message: "可以从浏览器导出的 CSV 导入，也可以手动添加网站、账号和密码。")
-            Button { model.newItem() } label: { Label("添加密码", systemImage: "plus") }
-                .buttonStyle(.primary).disabled(!model.canPresent)
+                      message: model.legacyVault ? "请调整搜索条件或显示所有账号。" : "可以从浏览器导出的 CSV 导入，也可以手动添加网站、账号和密码。")
+            if !model.legacyVault {
+                Button { model.newItem() } label: { Label("添加密码", systemImage: "plus") }
+                    .buttonStyle(.primary).disabled(!model.canPresent)
+            }
             Spacer(minLength: 54)
         } else {
             accountTable(accounts)
@@ -125,15 +178,14 @@ struct VaultPage: View {
         HStack {
             Text(model.selection.isEmpty ? "\(accounts.count) 个账号" : "已选 \(model.selection.count) 个账号").note()
             Spacer()
-            Text("修改本机密码不会修改网站的实际登录密码。").note()
+            Text("点眼睛查看单条密码，15 秒后自动隐藏。").note()
         }.padding(.horizontal, 27).padding(.bottom, 20)
     }
 
     private func choose(_ browser: VaultBrowser?) {
-        guard model.canPresent else { return }
+        guard model.canPresent, model.indexReady else { return }
         model.vaultBrowserFilter = browser
         model.selection = []
-        model.touch()
     }
 
     private func accountTable(_ accounts: [VaultItem]) -> some View {
@@ -152,14 +204,21 @@ struct VaultPage: View {
             TableColumn("账号") { item in
                 Text(item.label).lineLimit(1).truncationMode(.middle).help(item.label)
             }.width(min: 100, ideal: 180)
-            TableColumn("关联浏览器") { item in Origins(targets: model.reminders.origins[item.sourceKey] ?? []) }
-                .width(min: 90, ideal: 105, max: 126)
+            TableColumn("关联浏览器") { item in
+                if model.indexReady {
+                    Origins(targets: model.reminders.origins[item.sourceKey] ?? [])
+                } else {
+                    Text("未读取").note().help("尚未读取浏览器关联信息")
+                }
+            }.width(min: 90, ideal: 105, max: 126)
             TableColumn("操作") { item in
                 HStack(spacing: 0) {
                     IconButton(title: "查看密码", symbol: "eye", color: .ocean) { inspect(item) }
                     IconButton(title: "复制密码，30 秒后清理", symbol: "doc.on.doc") { model.copySecret(item) }
-                    IconButton(title: "编辑密码", symbol: "pencil") { edit(item) }
-                    IconButton(title: "永久删除本机密码", symbol: "trash", color: .rust) { model.deleteAccount(item) }
+                    if !model.legacyVault {
+                        IconButton(title: "编辑密码", symbol: "pencil") { edit(item) }
+                        IconButton(title: "永久删除本机密码", symbol: "trash", color: .rust) { model.deleteAccount(item) }
+                    }
                 }.disabled(!model.canPresent)
             }.width(132)
         }.tableStyle(.inset(alternatesRowBackgrounds: false))
@@ -167,58 +226,34 @@ struct VaultPage: View {
             if model.canPresent {
                 if ids.count == 1, let item = accounts.first(where: { ids.contains($0.id) }) {
                     Button("查看密码…") { inspect(item) }
-                    Button("编辑…") { edit(item) }
                     Button("复制密码…") { model.copySecret(item) }
-                    Button("永久删除…", role: .destructive) { model.deleteAccount(item) }
-                    Divider()
+                    if !model.legacyVault {
+                        Button("编辑…") { edit(item) }
+                        Button("永久删除…", role: .destructive) { model.deleteAccount(item) }
+                        Divider()
+                    }
                 }
-                Button("导出所选账号…") {
-                    guard model.canPresent, !ids.isEmpty, ids.isSubset(of: Set(model.visibleCredentials.map(\.id))) else { return }
-                    model.selection = ids
-                    model.outbound(.password)
-                }.disabled(ids.isEmpty)
+                if !model.legacyVault {
+                    Button("导出所选账号…") {
+                        guard model.canPresent, !ids.isEmpty, ids.isSubset(of: Set(model.visibleCredentials.map(\.id))) else { return }
+                        model.selection = ids
+                        model.outbound(.password)
+                    }.disabled(ids.isEmpty)
+                }
             }
         } primaryAction: { ids in
             if ids.count == 1, let item = accounts.first(where: { ids.contains($0.id) }) { edit(item) }
         }.padding(.horizontal, 14)
     }
 
-    private var locked: some View {
-        VStack(spacing: 0) {
-            Spacer()
-            ZStack {
-                Circle().stroke(Color.ocean.opacity(0.12), lineWidth: 1).frame(width: 156)
-                Circle().fill(Color.ocean.opacity(0.063)).frame(width: 130)
-                RoundedRectangle(cornerRadius: 24)
-                    .fill(LinearGradient(colors: [Color(red: 0.12, green: 0.65, blue: 0.61), Color(red: 0.03, green: 0.42, blue: 0.46)],
-                                         startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 80, height: 80).shadow(color: Color.ocean.opacity(0.18), radius: 14, y: 6)
-                Image(systemName: "key.fill").font(.system(size: 35, weight: .medium)).foregroundStyle(.white)
-            }
-            Text("密码库已锁定").font(.system(size: 23, weight: .semibold)).padding(.top, 12)
-            Text("用触控 ID 或 Mac 登录密码解锁。密码保存在本机钥匙串中。").font(.system(size: 13.5))
-                .foregroundStyle(Color.quiet).padding(.top, 10)
-            Button { Task { _ = await model.unlock() } } label: { Label("解锁密码库", systemImage: "touchid") }
-                .buttonStyle(.primary).padding(.top, 22).disabled(model.busy)
-            Spacer()
-            Hint(text: model.fill == nil
-                 ? "这里管理的是双栖的本机副本。可导入浏览器导出的 CSV，导出前双栖会先备份目标浏览器。"
-                 : "解锁后仅列出这个网站的账号。选择账号并再次验证后，才会向请求的浏览器填入密码。",
-                 icon: "lock.shield", color: .ocean)
-                .frame(maxWidth: 620).padding(.horizontal, 20).padding(.bottom, 29)
-        }.frame(maxWidth: .infinity).background(Color.surface, in: RoundedRectangle(cornerRadius: 19))
-            .overlay(RoundedRectangle(cornerRadius: 19).strokeBorder(Color.line))
-            .padding(.horizontal, 28).padding(.bottom, 28)
-    }
     private func inspect(_ item: VaultItem) {
-        guard model.canPresent, model.unlocked, model.page == .vault, model.fill == nil,
+        guard model.canPresent, model.accountsReady, !model.demo, model.page == .vault,
               model.visibleCredentials.contains(where: { $0.id == item.id }) else { return }
-        model.touch()
         model.panel = .inspectPassword(item, UUID())
     }
     private func edit(_ item: VaultItem) {
-        guard model.canPresent, model.page == .vault, model.visibleCredentials.contains(where: { $0.id == item.id }) else { return }
-        model.touch()
+        guard model.canPresent, model.accountsReady, !model.demo, !model.legacyVault, model.page == .vault,
+              model.visibleCredentials.contains(where: { $0.id == item.id }) else { return }
         model.panel = .password(item, origin: item.origin)
     }
 }
@@ -231,6 +266,9 @@ struct PasswordEditor: View {
     @State private var password = ""
     @State private var visible = false
     @StateObject private var peek = SavedPasswordPeek()
+    private var canEdit: Bool {
+        model.accountsReady && !model.legacyVault && !model.demo && model.fill == nil
+    }
     private var revealed: String? {
         guard let old, model.unlocked else { return nil }
         return peek.password(for: SavedPasswordContext(accountID: old.id, epoch: model.lockEpoch,
@@ -246,17 +284,17 @@ struct PasswordEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             SheetHeader(icon: "key.fill", title: old == nil ? "添加登录信息" : "编辑登录信息",
-                        subtitle: "账号和密码只保存在双栖的本机钥匙串条目中。", tint: .ocean)
+                        subtitle: "账号和密码保存在这台 Mac 的双栖密码库中。", tint: .ocean)
             VStack(alignment: .leading, spacing: 7) {
                 Text("网站").captionLabel()
-                TextField("https://example.com", text: $origin).field().onChange(of: origin) { _, _ in hideAndTouch() }
+                TextField("https://example.com", text: $origin).field().onChange(of: origin) { _, _ in hidePassword() }
                 if let normalized = try? Vault.normalizedOrigin(for: origin) {
                     Text("保存为 \(normalized)" + (normalized.hasPrefix("http://") ? "  ·  HTTP 站点不能使用扩展填入" : "")).note()
                 } else { Text("请包含协议，保存时会去掉路径和查询参数。").note() }
             }
             VStack(alignment: .leading, spacing: 7) {
                 Text("账号").captionLabel()
-                TextField("用户名或邮箱，可留空", text: $username).field().onChange(of: username) { _, _ in hideAndTouch() }
+                TextField("用户名或邮箱，可留空", text: $username).field().onChange(of: username) { _, _ in hidePassword() }
             }
             VStack(alignment: .leading, spacing: 7) {
                 Text("密码").captionLabel()
@@ -266,7 +304,7 @@ struct PasswordEditor: View {
                             ProtectedPasswordText(secret: revealed).frame(height: 18)
                         } else if visible { TextField("密码", text: $password).privacySensitive() }
                         else { SecureField(old == nil ? "输入新密码" : "留空沿用原密码", text: $password) }
-                    }.field().onChange(of: password) { _, _ in model.touch() }
+                    }.field()
                     IconButton(title: visible || revealed != nil ? "隐藏" : "显示",
                                symbol: visible || revealed != nil ? "eye.slash" : "eye") { showSecret() }
                     Button("随机生成") {
@@ -275,7 +313,6 @@ struct PasswordEditor: View {
                             peek.hide()
                             visible = true
                             revealID = UUID()
-                            model.touch()
                         } catch { problem = error.localizedDescription }
                     }.buttonStyle(.smallAction)
                 }
@@ -288,9 +325,8 @@ struct PasswordEditor: View {
                 if reading || model.busy { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("取消") { dismiss() }.buttonStyle(.secondaryAction).keyboardShortcut(.cancelAction)
-                Button("验证并保存") {
-                    peek.hide()
-                    visible = false
+                Button(model.unlocked ? "保存" : "验证并保存") {
+                    hidePassword()
                     if let old, (try? Vault.normalizedOrigin(for: origin)) != old.origin { confirmSite = true }
                     else { save() }
                 }.buttonStyle(.primary).keyboardShortcut(.defaultAction).disabled(origin.isEmpty || (old == nil && password.isEmpty))
@@ -313,7 +349,7 @@ struct PasswordEditor: View {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
                 if revealID == token { visible = false }
             }
-            .disabled(model.busy || reading || !model.unlocked || model.fill != nil)
+            .disabled(model.busy || reading || !canEdit)
             .interactiveDismissDisabled(model.busy || reading)
             .alert("将登录信息更换到另一个网站？", isPresented: $confirmSite) {
                 Button("取消", role: .cancel) {}
@@ -325,20 +361,17 @@ struct PasswordEditor: View {
         editorEpoch = nil
         password = ""
         username = ""
-        peek.hide()
-        visible = false
+        hidePassword()
         confirmSite = false
     }
 
-    private func hideAndTouch() {
+    private func hidePassword() {
         peek.hide()
         visible = false
-        model.touch()
     }
 
     private func showSecret() {
-        guard let epoch = editorEpoch, epoch == model.lockEpoch, !reading, !model.busy,
-              model.unlocked, model.fill == nil else { return }
+        guard let epoch = editorEpoch, epoch == model.lockEpoch, !reading, !model.busy, canEdit else { return }
         if revealed != nil { peek.hide(); return }
         if visible || !password.isEmpty || old == nil { visible.toggle(); revealID = UUID(); return }
         guard let old, (try? Vault.normalizedOrigin(for: origin)) == old.origin,
@@ -360,8 +393,7 @@ struct PasswordEditor: View {
     }
 
     private func save() {
-        guard let epoch = editorEpoch, epoch == model.lockEpoch, !reading, !model.busy,
-              model.unlocked, model.fill == nil else { return }
+        guard let epoch = editorEpoch, epoch == model.lockEpoch, !reading, !model.busy, canEdit else { return }
         reading = true
         Task {
             defer { reading = false }

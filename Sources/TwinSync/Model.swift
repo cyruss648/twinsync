@@ -159,8 +159,22 @@ final class AppModel: ObservableObject {
     @Published var openExample = false
 
     let demo: Bool
-    let vault: Vault
-    let privateFile: PrivateIndexFile?
+    var vault: Vault
+    let legacySource: Vault
+    let localPasswords: LocalVaultStore
+    let passwordDirectory: URL
+    @Published var legacyVault = false
+    @Published var accountLoadError: String?
+    @Published var indexReady = false
+    var loadingAccounts: Task<(Vault, [VaultItem], Bool), Error>?
+    let passwordAccess = PasswordAccess()
+    #if DEBUG
+    var passwordAuthenticatorForTesting: (() async throws -> Void)?
+    #endif
+    @Published var passwordDeadline: ContinuousClock.Instant?
+    var preparingVault: Task<PrivateIndex, Error>?
+    var expiryTask: Task<Void, Never>?
+    var passwordPublication = PublicationGuard()
     var store: LibraryStore?
     var server: BridgeServer?
     lazy var updates = UpdateCenter()
@@ -168,19 +182,20 @@ final class AppModel: ObservableObject {
     var context: LAContext?
     @Published var lockEpoch = UUID()
     var publication = PublicationGuard()
-    var lastUse = Date.distantPast
+    var authenticationStarted: ContinuousClock.Instant?
     var copiedChangeCount: Int?
     private var noticeID = UUID()
     private var tokens: [NSObjectProtocol] = []
     var bridgePath: URL { Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("TwinBridge") }
     var registration: Registration { Registration(executable: bridgePath) }
-    var unlocked: Bool { credentials != nil }
+    var accountsReady: Bool { credentials != nil && accountLoadError == nil }
+    var unlocked: Bool { passwordDeadline != nil && passwordAccess.isActive }
     var current: Asset { page == .vault ? .password : .book }
     var reviewCount: Int { state.catalogue.reviews.count + reminders.tasks.count }
     var writable: Bool { fatal == nil && !busy }
     var canNavigate: Bool { !busy && panel == nil && confirmation == nil && !openExample && context == nil }
     var hasExportableItems: Bool {
-        if page == .vault { return unlocked && fill == nil && !visibleCredentials.isEmpty }
+        if page == .vault { return accountsReady && !legacyVault && fill == nil && !visibleCredentials.isEmpty }
         guard page == .books, !index.order.isEmpty else { return false }
         if bookBrowserFilter == nil && selectedFolder == nil && !sameAddress && search.isEmpty { return true }
         return !visibleBooks.isEmpty
@@ -189,11 +204,13 @@ final class AppModel: ObservableObject {
     var recentBrowser: VaultBrowser = .chrome
 
     init(demo: Bool = false, directory: URL = Identity.directory, listen: Bool = true,
-         extensions: BrowserExtensions? = nil) {
+         extensions: BrowserExtensions? = nil, legacy: Vault? = nil, passwordStore: LocalVaultStore? = nil) {
         self.demo = demo
         self.extensions = extensions ?? BrowserExtensions()
-        self.vault = demo ? Vault.inMemory() : Vault()
-        self.privateFile = demo ? nil : PrivateIndexFile(directory: directory)
+        self.passwordDirectory = directory
+        self.legacySource = legacy ?? (demo ? .inMemory() : Vault())
+        self.localPasswords = passwordStore ?? LocalVaultStore(directory: directory)
+        self.vault = legacySource
         if demo {
             do { try populateExample() } catch { self.fatal = error.localizedDescription }
             return
@@ -297,7 +314,7 @@ final class AppModel: ObservableObject {
     func newItem(folder: Bool = false) {
         guard canPresent else { return }
         if page == .vault {
-            guard unlocked, !demo else { return }
+            guard accountsReady, !legacyVault, !demo else { return }
             panel = .password(nil, origin: originFilter)
         } else {
             if page != .books { go(.books) }
@@ -307,10 +324,10 @@ final class AppModel: ObservableObject {
     func inbound(_ asset: Asset, source: VaultBrowser? = nil, url: URL? = nil) {
         guard canPresent, !demo else { return }
         go(asset == .book ? .books : .vault)
-        if asset == .password && !unlocked {
+        if asset == .password && !accountsReady {
             Task {
-                guard self.canPresent, self.page == .vault, await self.unlock(),
-                      self.canPresent, self.unlocked, self.page == .vault else { return }
+                guard self.canPresent, self.page == .vault, await self.loadAccountList(),
+                      self.canPresent, self.accountsReady, self.page == .vault else { return }
                 self.panel = .inbound(asset, source ?? self.recentBrowser, url)
             }
         } else { panel = .inbound(asset, source ?? recentBrowser, url) }
@@ -318,7 +335,7 @@ final class AppModel: ObservableObject {
     func outbound(_ asset: Asset) {
         guard canPresent, !demo, current == asset else { return }
         if asset == .password {
-            guard unlocked, page == .vault else { return }
+            guard accountsReady, !legacyVault, page == .vault else { return }
             let visible = Set(visibleCredentials.map(\.id))
             let ids = selection.isEmpty ? visible : selection.intersection(visible)
             guard !ids.isEmpty else { notice("当前没有可导出的账号。"); return }

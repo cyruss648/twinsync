@@ -29,16 +29,22 @@ Select **体验示例** on the empty bookmark screen to try an in-memory library
 | Use a password | Select the extension’s fill action for a supported top-level HTTPS sign-in form, confirm the origin and authorize on your Mac. TwinSync never submits the form. Browser-native password store changes require a file import or manual action in that browser. |
 | Recover | Under **活动与备份**, pick a profile and time, capture the current state, then retrieve the original file. Import rules vary by browser. The operation cannot roll an entire profile back to a point in time. |
 
-**Password CSV files are plain text.** Keep them off cloud drives, verify that skipped records still have a secure copy, then remove the exported files. Passkeys, one-time password seeds, cookies and sessions are outside the migration scope. Passwords live in the local macOS Keychain. Encrypted archives depend on that same user’s Keychain. Bookmarks, including URLs in snapshots, are stored as ordinary local files.
+**Password CSV files are plain text.** Keep them off cloud drives, verify that skipped records still have a secure copy, then remove the exported files. Passkeys, one-time password seeds, cookies and sessions are outside the migration scope.
+
+In the 1.1.5 vault, sites and usernames are readable metadata. TwinSync separately encrypts each password and the list of sources and reminders in `passwords-v2.sealed`. The local macOS Keychain holds the master key. Browser backups use a separate key in the same user’s Keychain. Bookmarks and snapshot URLs are ordinary local files. See [storage and permissions](SECURITY.md).
 
 ### Inspect one password
 
-Unlock **密码库**, search for the account and click its eye icon. Authenticate on your Mac to display one saved password for up to 15 seconds. Moving focus away or clicking **隐藏** hides it sooner. If an import groups multiple passwords under a single website and username, use **查看此行密码** in **冲突** to check one candidate at a time. Pick at most one per account. CSV order does not establish recency. Unresolved rows may be left unchecked while other accounts are imported.
+Open **密码库** to browse or search sites and usernames without unlocking. Click the eye icon to view one password for up to 15 seconds. Switching windows or clicking **隐藏** hides it sooner.
+
+**Viewing, copying and exporting passwords share a fixed ten-minute window** from the first successful verification. Further actions do not extend it. Select **结束密码授权** (`⌘L`) to end it early. Access also ends when you lock your screen, put your Mac to sleep or switch users. Each browser fill requires fresh approval. macOS may separately request access to older Keychain entries or the browser backup key.
+
+**Upgrading an older vault?** The legacy vault is read-only. You can view or copy individual passwords, but bulk export is unavailable. Select **导入密码** and supply one complete source CSV covering every legacy account. Choose one row for each legacy account with conflicting passwords in the file. **建立新版加密库…** uses the CSV passwords and rebuilds the source list from the chosen browser. TwinSync retains the original vault and reminders for use with the older app. Later changes do not carry back automatically. See [migration steps](Docs/浏览器导入与导出.md#从旧版密码库迁移).
 
 <details>
-<summary>See the password and import controls with sample accounts</summary>
+<summary>See sample accounts and import controls from an earlier version</summary>
 
-<img src="Docs/Images/vault-actions.png" alt="Use the eye icon in the actions column to authenticate and view one entry" width="816">
+<img src="Docs/Images/vault-actions.png" alt="Use the eye icon in the actions column to view one entry" width="816">
 <img src="Docs/Images/import-conflicts.png" alt="Preview a conflicting password before selecting the corresponding row" width="634">
 </details>
 
@@ -46,7 +52,7 @@ Unlock **密码库**, search for the account and click its eye icon. Authenticat
 
 Use files for a one-way transfer. You can skip both extensions. If your library already has bookmarks, **核对书签** can send library-only items back to Chrome.
 
-1. Export bookmark HTML and password CSV from the intended Chrome profile. Preview each file in TwinSync with Chrome as the source. For each conflicting login, choose at most one verified Chrome row. Accepting a replacement changes the copy in TwinSync. Skip it if unsure.
+1. Export bookmark HTML and password CSV from the intended Chrome profile. Preview each file with Chrome as the source. The new vault matches sites and usernames without reading saved passwords. It skips existing accounts (**本机已有**) by default. To check actual differences, use **比对本机密码…** first. This refreshes the preview and clears your selections. If the file contains different passwords for one account, use **查看此行密码** to inspect each candidate. Select **采用此行** for at most one verified row per account. Confirming a replacement changes the local password. CSV order does not establish recency.
 2. Select only records you reviewed. A Chrome filter may include earlier imports, and selecting a folder includes its hidden children. Before **each** export to Zen, back up the target profile’s current full HTML and CSV. After importing bookmarks, refresh both backups before transferring passwords.
 3. Start with items missing in Zen. To include existing logins whose passwords differ, explicitly choose them under **密码不同**. Check Zen’s import report and `about:logins` for old values it kept. Items absent from the files stay in Zen. See the [migration guide](Docs/浏览器导入与导出.md).
 

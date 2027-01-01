@@ -228,7 +228,7 @@ struct Welcome: View {
                 in: RoundedRectangle(cornerRadius: 19))
             .overlay(RoundedRectangle(cornerRadius: 19).strokeBorder(Color.iris.opacity(0.12)))
             HStack(spacing: 15) {
-                action(icon: "key.fill", color: .ocean, title: "导入已有密码", subtitle: "用钥匙串保管，按网站和账号整理。") {
+                action(icon: "key.fill", color: .ocean, title: "导入已有密码", subtitle: "在本机加密保管，按网站和账号整理。") {
                     if !model.demo { model.go(.vault) }
                 }.disabled(model.demo)
                 action(icon: "externaldrive.badge.checkmark", color: .iris, title: "写回浏览器前先备份", subtitle: "书签和密码一起加密保存，可按次找回。") {

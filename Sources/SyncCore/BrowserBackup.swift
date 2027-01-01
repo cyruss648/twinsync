@@ -51,14 +51,40 @@ public struct BrowserBackupContents: Equatable, Sendable {
 
 public struct BrowserBackupStore: Sendable {
     private let directory: URL
-    private let testKey: SymmetricKey?
+    private let keyProvider: @Sendable (Bool) throws -> SymmetricKey
     private static let lock = NSLock()
 
     /// The caller owns the app support directory and the interactive unlock step.
     /// Backup files are placed in its private BrowserBackups child directory.
     public init(directory: URL, testKey: SymmetricKey? = nil) {
         self.directory = directory
-        self.testKey = testKey
+        keyProvider = { create in
+            if let testKey { return testKey }
+            return try Self.localKey(create: create, security: .system)
+        }
+    }
+
+    init(directory: URL, keyProvider: @escaping @Sendable (Bool) throws -> SymmetricKey) {
+        self.directory = directory
+        self.keyProvider = keyProvider
+    }
+
+    /// A process-local reference to the exact authenticated ciphertext. A
+    /// password ticket must not retain a key provider or any original files.
+    struct PasswordProof: Sendable {
+        fileprivate let directory: URL
+        fileprivate let id: UUID
+        fileprivate let digest: Data
+
+        func verify(_ backup: BrowserBackup) throws {
+            try BrowserBackupStore.lock.withLock {
+                guard backup.id == id, backup.purpose == .passwords,
+                      let files = try BrowserBackupFiles(directory: directory, create: false),
+                      try Data(SHA256.hash(data: files.read(id))) == digest else {
+                    throw Problem("备份无法验证，已取消写回。")
+                }
+            }
+        }
     }
 
     public static func validate(bookmarks: BrowserBackupInput, passwords: BrowserBackupInput) throws -> BrowserBackupCounts {
@@ -84,6 +110,13 @@ public struct BrowserBackupStore: Sendable {
 
     public func create(target: VaultBrowser, profile: String? = nil, purpose: BrowserBackupPurpose,
                        bookmarks: BrowserBackupInput, passwords: BrowserBackupInput) throws -> BrowserBackup {
+        try createVerified(target: target, profile: profile, purpose: purpose,
+                           bookmarks: bookmarks, passwords: passwords).contents.metadata
+    }
+
+    func createVerified(target: VaultBrowser, profile: String?, purpose: BrowserBackupPurpose,
+                        bookmarks: BrowserBackupInput, passwords: BrowserBackupInput) throws
+        -> (contents: BrowserBackupContents, proof: PasswordProof?) {
         let counts = try Self.validate(bookmarks: bookmarks, passwords: passwords)
         let alias = profile?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard alias.utf8.count <= 256, alias.rangeOfCharacter(from: .controlCharacters) == nil else {
@@ -112,12 +145,16 @@ public struct BrowserBackupStore: Sendable {
             try files.write(encrypted, id: record.id) {
                 // Re-open the final path. Compare the original bytes, including fields the
                 // application cannot represent, before the caller may continue a write-back.
-                let persisted = try Self.archive(record.id, files: files, key: key)
-                guard try persisted.open(key: key) == contents else {
+                let persisted = try files.read(record.id)
+                guard persisted == encrypted,
+                      try BrowserBackupArchive(persisted, id: record.id, key: key).open(key: key) == contents else {
                     throw Problem("备份回读与原件不一致，已停止回写。")
                 }
             }
-            return record
+            let proof = purpose == .passwords
+                ? PasswordProof(directory: directory, id: record.id, digest: Data(SHA256.hash(data: encrypted)))
+                : nil
+            return (contents, proof)
         }
     }
 
@@ -172,11 +209,9 @@ public struct BrowserBackupStore: Sendable {
     }
 
     private func key(create: Bool) throws -> SymmetricKey {
-        if let testKey {
-            guard testKey.bitCount == 256 else { throw Problem("备份密钥长度无效。") }
-            return testKey
-        }
-        return try Self.localKey(create: create, security: .system)
+        let value = try keyProvider(create)
+        guard value.bitCount == 256 else { throw Problem("备份密钥长度无效。") }
+        return value
     }
 
     /// Use the local macOS file keychain. There is no synchronizable attribute,

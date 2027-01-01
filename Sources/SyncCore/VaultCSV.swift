@@ -1,6 +1,8 @@
 import Foundation
 
 public enum VaultImportStatus: String, Sendable {
+    /// The account exists locally. No comparison with its saved password was made.
+    case existing
     case added, duplicate, conflict, invalid, failed, held
 }
 
@@ -13,15 +15,19 @@ public struct VaultImportRow: Identifiable, Equatable, Sendable {
     public let status: VaultImportStatus
     public let vaultID: String?
     public let sourceKey: String?
-    public var canResolve: Bool { status == .conflict && ticket != nil }
+    public var canResolve: Bool { (status == .conflict || status == .existing) && ticket != nil }
     let ticket: Data?
 }
 
 /// Every non-empty data record belongs to exactly one result category. During
 /// preview, added means eligible for import. No password is included in this report.
 public struct VaultImportReport: Equatable, Sendable {
+    /// This preview or receipt used local account metadata only. Duplicates in
+    /// this mode are repeated copies of a new entry within the selected file.
+    public fileprivate(set) var accountsOnly = false
     public var total: Int { rows.count }
     public private(set) var added = 0
+    public private(set) var existing = 0
     public private(set) var duplicates = 0
     public private(set) var conflicts = 0
     public private(set) var invalid = 0
@@ -29,17 +35,20 @@ public struct VaultImportReport: Equatable, Sendable {
     public private(set) var held = 0
     public fileprivate(set) var rows: [VaultImportRow] = []
     fileprivate var previewToken: Data?
+    fileprivate var previewExclusions: Set<String> = []
 
     /// Only an original preview can authorize a row. A commit receipt can also
     /// contain resolvable conflicts, but it has no preview token.
-    func containsPreviewConflict(_ row: VaultImportRow) -> Bool {
-        row.canResolve && previewToken == row.ticket && rows.contains(row)
+    func containsPreviewConflict(_ row: VaultImportRow, excluding: Set<String>) -> Bool {
+        row.canResolve && previewToken == row.ticket && (!accountsOnly || previewExclusions == excluding)
+            && rows.contains(row)
     }
 
     fileprivate mutating func record(_ id: Int, _ status: VaultImportStatus, item: VaultItem? = nil,
                                      vaultID: String? = nil, ticket: Data? = nil) {
         switch status {
         case .added: added += 1
+        case .existing: existing += 1
         case .duplicate: duplicates += 1
         case .conflict: conflicts += 1
         case .invalid: invalid += 1
@@ -94,6 +103,7 @@ struct VaultCSV {
 
     private let groups: [Group]
     private let initial: VaultImportReport
+    private let exclusions: Set<String>
 
     init(data: Data, excluding: Set<String> = []) throws {
         var report = VaultImportReport()
@@ -134,6 +144,7 @@ struct VaultCSV {
         guard header != nil else { throw VaultError.invalidHeader }
         self.groups = groups
         self.initial = report
+        self.exclusions = excluding
     }
 
     func selected(_ row: VaultImportRow) throws -> (VaultItem, Data) {
@@ -160,42 +171,56 @@ struct VaultCSV {
         }
     }
 
-    func apply(to store: VaultStore, commit: Bool, ticket: Data,
+    func apply(to store: VaultStore, commit: Bool, ticket: Data, accountsOnly: Bool,
                confirming preview: VaultImportReport? = nil) throws -> VaultImportReport {
         var report = initial
-        if !commit && (!groups.isEmpty || !report.rows.isEmpty) { report.previewToken = ticket }
+        report.accountsOnly = accountsOnly
+        if !commit && (!groups.isEmpty || !report.rows.isEmpty) {
+            report.previewToken = ticket
+            if accountsOnly { report.previewExclusions = exclusions }
+        }
         if let preview {
-            guard commit, preview.previewToken == ticket else { throw VaultError.invalidConflict }
+            guard commit, preview.previewToken == ticket, preview.accountsOnly == accountsOnly,
+                  !accountsOnly || preview.previewExclusions == exclusions else { throw VaultError.invalidConflict }
         }
         if groups.isEmpty {
             if let preview, preview.rows != report.rows { throw VaultError.invalidConflict }
             return report
         }
         var existing: [String: VaultItem] = [:]
+        var ids = Set<String>()
         for item in try store.metadata() {
-            guard existing.updateValue(item, forKey: item.account) == nil else { throw VaultError.invalidMetadata }
+            guard ids.insert(item.id).inserted,
+                  existing.updateValue(item, forKey: item.account) == nil else { throw VaultError.invalidMetadata }
         }
-        // Restrict the access-controlled read to accounts represented in this
-        // import. A CSV containing only new accounts must not unlock the vault.
-        let overlappingItems = groups.compactMap { existing[$0.item.account] }
-        let existingSecrets = try store.secrets(for: overlappingItems)
+        // Account previews and their confirmation must never enter a secret
+        // read path, even for an empty batch or a file with many overlaps.
+        var existingSecrets: [String: Data] = [:]
+        if !accountsOnly {
+            let overlappingItems = groups.compactMap { existing[$0.item.account] }
+            if !overlappingItems.isEmpty { existingSecrets = try store.secrets(for: overlappingItems) }
+        }
         var eligible: [Group] = []
-        // Complete parsing and conflict checks before the first mutation. Read only
-        // one exact existing record for each overlapping account, never all secrets.
         for group in groups {
-            if let current = existing[group.item.account] {
+            let current = existing[group.item.account]
+            if let current, !accountsOnly {
                 guard let password = existingSecrets[current.account] else { throw VaultError.notFound }
                 for record in group.records {
                     let same = record.password == password
                     report.record(record.id, same ? .duplicate : .conflict, item: current,
                                   vaultID: current.id, ticket: same ? nil : ticket)
                 }
-            } else if group.records.dropFirst().allSatisfy({ $0.password == group.records[0].password }) {
+                continue
+            }
+            let consistent = group.records.dropFirst().allSatisfy { $0.password == group.records[0].password }
+            if current == nil && consistent {
                 eligible.append(group)
             } else {
-                // No basis for picking a winner from multiple passwords in one file.
+                // Repeated copies of an existing account do not prove a match.
+                // Multiple different file values always require a single choice.
                 for record in group.records {
-                    report.record(record.id, .conflict, item: group.item, ticket: ticket)
+                    report.record(record.id, consistent ? .existing : .conflict, item: current ?? group.item,
+                                  vaultID: current?.id, ticket: ticket)
                 }
             }
         }

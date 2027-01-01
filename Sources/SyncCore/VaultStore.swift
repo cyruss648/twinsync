@@ -13,8 +13,7 @@ protocol VaultStore: AnyObject {
 }
 
 extension VaultStore {
-    /// Stores without a bulk primitive retain the same behavior. The system
-    /// Keychain implementation overrides this with one access-controlled read.
+    /// Fall back to individual reads on stores without a bulk operation.
     func secrets(for items: [VaultItem]) throws -> [String: Data] {
         var result = [String: Data](minimumCapacity: items.count)
         for item in items { result[item.account] = try secret(for: item) }
@@ -135,10 +134,8 @@ final class KeychainVaultStore: VaultStore {
         return data
     }
 
-    /// Read the batch through one LAContext. macOS does not allow
-    /// kSecMatchLimitAll to return password data, but the same context can be
-    /// reused for each exact account query and presents one authentication
-    /// request for the whole preview.
+    /// Legacy item access controls can prompt separately even when queries
+    /// share a context. Account previews and v2 setup must never enter here.
     func secrets(for items: [VaultItem]) throws -> [String: Data] {
         guard !items.isEmpty else { return [:] }
         let context = LAContext()
@@ -184,4 +181,19 @@ final class KeychainVaultStore: VaultStore {
         default: throw VaultError.keychain(status)
         }
     }
+}
+
+/// Production code only uses v1 as an inventory and for single-item access.
+/// Even a mistaken call to a write API cannot change these rollback records.
+final class LegacyVaultReader: VaultStore {
+    private let source: VaultStore
+    init(_ source: VaultStore = KeychainVaultStore()) { self.source = source }
+
+    func metadata() throws -> [VaultItem] { try source.metadata() }
+    func secret(for item: VaultItem) throws -> Data { try source.secret(for: item) }
+    func secrets(for items: [VaultItem]) throws -> [String: Data] { throw Self.readOnly }
+    func insert(_ item: VaultItem, password: Data) throws { throw Self.readOnly }
+    func replace(_ old: VaultItem, with item: VaultItem, password: Data) throws { throw Self.readOnly }
+    func remove(_ item: VaultItem) throws { throw Self.readOnly }
+    static let readOnly = Problem("旧库只支持账号浏览和单条查看，请先用完整的来源文件建立新版库。")
 }

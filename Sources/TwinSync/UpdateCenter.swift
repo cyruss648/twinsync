@@ -222,7 +222,7 @@ final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate {
         let message: String?
         if !state.screenUnlocked { message = "请解锁屏幕后继续。" }
         else if state.occupied { message = "当前操作结束后继续检查或安装。" }
-        else if !state.vaultLocked && (preparedVersion != nil || resumeRelaunch != nil) { message = "请先锁定密码库再安装。" }
+        else if !state.vaultLocked && (preparedVersion != nil || resumeRelaunch != nil) { message = "请先结束密码授权再安装。" }
         else if checks.pending { message = "当前更新任务结束后会再检查。" }
         else { message = nil }
         if waiting != message { waiting = message }

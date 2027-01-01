@@ -260,6 +260,7 @@ private struct BackupCapture {
     let right: Data?
     let counts: BrowserBackupCounts
     let epoch: UUID
+    let passwordGrant: PublicationGuard?
     var book: BrowserBackupInput { left.map(BrowserBackupInput.file) ?? .confirmedEmpty }
     var password: BrowserBackupInput { right.map(BrowserBackupInput.file) ?? .confirmedEmpty }
 }
@@ -270,6 +271,7 @@ struct BackupStep: View {
     var purpose: BrowserBackupPurpose
     var initialAlias = ""
     var directSnapshot: Snapshot? = nil
+    var passwordSelection: Set<String>? = nil
     var cancel: () -> Void
     var complete: (BackupTicket) -> Void
     @StateObject private var form = Receiving()
@@ -313,6 +315,13 @@ struct BackupStep: View {
             }
         }.onAppear { form.profile = initialAlias }
             .onDisappear { capture = nil; form.finish(model) }
+            .onChange(of: model.passwordDeadline) { old, next in
+                guard purpose == .passwords, old != nil, next == nil, askEmpty else { return }
+                askEmpty = false
+                capture = nil
+                form.busy = false
+                form.problem = "密码授权已结束，请重新确认目标文件并备份。"
+            }
             .interactiveDismissDisabled(form.busy)
             .alert("请再次核对备份内容", isPresented: $askEmpty) {
                 Button("返回检查", role: .cancel) { capture = nil; form.busy = false }
@@ -325,16 +334,36 @@ struct BackupStep: View {
             }
     }
 
+    private func requireApproval(_ epoch: UUID, grant: PublicationGuard?) throws {
+        guard !Task.isCancelled, epoch == model.lockEpoch, form.busy, form.ready else {
+            throw Problem("备份授权或选择已变化，请重新核对。")
+        }
+        if purpose == .passwords {
+            guard let grant, let passwordSelection else { throw Problem("请重新选择需要导出的账号。") }
+            try model.requirePasswordExport(epoch, selection: passwordSelection, grant: grant)
+        }
+    }
+
     private func preflight() {
-        guard !form.busy, form.ready else { return }
+        guard !model.busy, !form.busy, form.ready else { return }
+        let generation = model.lockEpoch
         form.busy = true
         form.problem = ""
         Task {
             do {
-                try await model.authorize("为 \(target.title) 加密备份当前书签和密码")
+                let grant: PublicationGuard?
+                if purpose == .passwords {
+                    guard let passwordSelection else { throw Problem("请选择需要导出的账号。") }
+                    try model.requirePasswordExport(generation, selection: passwordSelection)
+                    try await model.authorizePasswords("为 \(target.title) 加密备份并核对待导出的密码")
+                    grant = model.passwordPublication
+                } else {
+                    try await model.authorize("为 \(target.title) 加密备份当前书签和密码")
+                    grant = nil
+                }
+                try requireApproval(generation, grant: grant)
                 try form.validateSelection(.book)
                 try form.validateSelection(.password)
-                let generation = model.lockEpoch
                 let book = form.bookURL, pass = form.passURL
                 let stamps = form.identities
                 let missingBook = form.emptyBooks, missingPass = form.emptyPasswords
@@ -349,9 +378,9 @@ struct BackupStep: View {
                     let passwords = b.map(BrowserBackupInput.file) ?? .confirmedEmpty
                     if let live { try BackupCoverage.verify(bookmarks: books, covers: live) }
                     let counts = try BrowserBackupStore.validate(bookmarks: books, passwords: passwords)
-                    return BackupCapture(left: a, right: b, counts: counts, epoch: generation)
+                    return BackupCapture(left: a, right: b, counts: counts, epoch: generation, passwordGrant: grant)
                 }.value
-                guard generation == model.lockEpoch else { form.busy = false; return }
+                try requireApproval(generation, grant: grant)
                 if value.counts.bookmarkCount == 0 || value.counts.passwordCount <= value.counts.invalidPasswords {
                     capture = value
                     askEmpty = true
@@ -361,19 +390,23 @@ struct BackupStep: View {
     }
 
     private func create(_ value: BackupCapture) {
+        capture = nil
         guard value.epoch == model.lockEpoch, let directory = model.store?.directory else { form.busy = false; return }
         Task {
-            defer { form.busy = false; capture = nil }
+            defer { form.busy = false }
             do {
+                try requireApproval(value.epoch, grant: value.passwordGrant)
                 try form.validateSelection(.book)
                 try form.validateSelection(.password)
                 let alias = form.profile, live = directSnapshot
+                let selection = passwordSelection.map { (ids: $0, store: model.localPasswords) }
                 let archive = BrowserBackupStore(directory: directory)
                 let ticket = try await Task.detached(priority: .userInitiated) {
                     try BackupTicket.prepare(archive, target: target, profile: alias, purpose: purpose,
-                                             bookmarks: value.book, passwords: value.password, directSnapshot: live)
+                                             bookmarks: value.book, passwords: value.password, directSnapshot: live,
+                                             passwordSelection: selection)
                 }.value
-                guard value.epoch == model.lockEpoch else { return }
+                try requireApproval(value.epoch, grant: value.passwordGrant)
                 // The files and inbox can change while the archive is being
                 // verified. Keep that archive, but never issue its write ticket.
                 do {
@@ -390,6 +423,7 @@ struct BackupStep: View {
                     form.problem += " 加密备份已保留，未放行本次写回。请核对后重新备份。"
                     return
                 }
+                try requireApproval(value.epoch, grant: value.passwordGrant)
                 model.log(.setup, "已加密并回读 \(target.title) 的书签和密码备份")
                 complete(ticket)
             } catch { form.problem = error.localizedDescription }
